@@ -248,7 +248,7 @@ LIB := libeosllm.a
 # ---------------------------------------------------------------------
 # Top-level targets
 # ---------------------------------------------------------------------
-.PHONY: all lib test tools cli bench convert server config clean sanitize determinism fuzz-eosm fuzz-gguf fuzz-corpus fuzz-corpus-gguf benchmark bench-diff sanitize-bench smoke sanitize-cli smoke-all all-checks help check-errors check-includes stat server-smoke
+.PHONY: all lib test tools cli bench convert server config clean sanitize determinism fuzz-eosm fuzz-gguf fuzz-corpus fuzz-corpus-gguf benchmark bench-diff sanitize-bench smoke sanitize-cli smoke-all all-checks help check-errors check-includes check-os-shims stat server-smoke
 
 all: lib
 
@@ -487,6 +487,7 @@ all-checks:
 	echo "==== make determinism ===="     ; $(MAKE) determinism; \
 	echo "==== make check-errors ===="    ; $(MAKE) check-errors; \
 	echo "==== make check-includes ====" ; $(MAKE) check-includes; \
+	echo "==== make check-os-shims ====" ; $(MAKE) check-os-shims; \
 	echo "==== make sanitize ===="        ; $(MAKE) sanitize; \
 	echo "==== make sanitize-cli ===="    ; $(MAKE) sanitize-cli; \
 	echo "==== make sanitize-bench ===="  ; $(MAKE) sanitize-bench; \
@@ -539,6 +540,16 @@ check-errors:
 check-includes:
 	@bash tools/check_includes.sh
 
+# Verify the non-POSIX OS shims (src/os/{baremetal,wasm,zephyr,freertos}.c),
+# each of which is OFF in the default build. Honest about what runs vs
+# what is only syntax-checked on a host without the RTOS/wasm toolchains:
+#   baremetal : freestanding compile + a real runtime test
+#   wasm      : compile-smoke of the portable path (or --target=wasm32)
+#   zephyr    : -fsyntax-only against stub headers (structural only)
+#   freertos  : -fsyntax-only against stub headers (structural only)
+check-os-shims:
+	@bash tools/check_os_shims.sh
+
 # Print headline numbers (file/test/site counts + LOC). Useful for
 # changelog generation and "how big is the engine right now" checks.
 stat:
@@ -560,6 +571,12 @@ help:
 	@echo "    smoke            build cli + run --smoke"
 	@echo "    smoke-all        run all 5 cli smoke variants with assertions"
 	@echo "                       (smoke, smoke-bad-magic, last-error, caps, metadata)"
+	@echo ""
+	@echo "  Static checks:"
+	@echo "    check-errors     every EOSI_LOG_ERROR string in src/ is unique"
+	@echo "    check-includes   src/ never includes from tests/tools/build"
+	@echo "    check-os-shims   verify non-POSIX OS shims (baremetal runtime +"
+	@echo "                       wasm compile-smoke + zephyr/freertos syntax)"
 	@echo ""
 	@echo "  Sanitizer pipelines:"
 	@echo "    sanitize         clean + ASan/UBSan/LeakSan over the unit suite"
