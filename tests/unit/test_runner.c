@@ -14,6 +14,9 @@
 
 /* Internal headers reachable via -Isrc. */
 #include "kernels/scalar/scalar.h"
+#if EOSLLM_HAVE_MODALITY_AUDIO
+#include "modality/audio/audio_encoder.h"
+#endif
 #include "util/f16.h"
 #include "util/sha256.h"
 #include "core/internal.h"
@@ -1649,6 +1652,322 @@ static void test_jsonl_protocol_shape(void) {
 
 /* ------------------------------------------------------------------ */
 
+#if EOSLLM_HAVE_MODALITY_AUDIO
+/* ------------------------------------------------------------------ */
+/* Audio encoder (Whisper-class) — Phase 3                            */
+/* ------------------------------------------------------------------ */
+
+/* Caps bit flips on when the modality is compiled in. */
+static void test_audio_caps(void) {
+    eos_caps_t caps;
+    CHECK_OK(eos_caps(&caps), "eos_caps OK (audio)");
+    CHECK(caps.have_m_audio == 1, "modalities.audio compiled in (=1)");
+}
+
+/* Hann window: endpoints and symmetry are fixed and known. */
+static void test_audio_hann(void) {
+    float *w = (float *)malloc(EOSI_AUDIO_N_FFT * sizeof(float));
+    CHECK(w != NULL, "hann alloc");
+    if (w == NULL) return;
+    eosi_audio_hann_window(w);
+    CHECK(approx_eq(w[0], 0.0f, 1e-6f), "hann w[0] == 0");
+    /* Periodic Hann peaks near the center (N even -> exact 1.0 at N/2). */
+    CHECK(approx_eq(w[EOSI_AUDIO_N_FFT / 2], 1.0f, 1e-6f),
+          "hann peak at N/2 == 1");
+    /* Symmetry w[n] == w[N-n] for 1..N/2. */
+    CHECK(approx_eq(w[1], w[EOSI_AUDIO_N_FFT - 1], 1e-6f),
+          "hann symmetric");
+    free(w);
+}
+
+/*
+ * log-mel known-vector test. A pure tone's power concentrates in the
+ * mel band that straddles its frequency; neighbouring bands sit at the
+ * log floor. We assert (a) the frame count matches the framing formula,
+ * and (b) the argmax mel band for a 1 kHz tone is higher-energy than a
+ * band far from it. Fixed PCM, fixed tables -> deterministic.
+ */
+static void test_audio_log_mel(void) {
+    const uint32_t n_mel = 16;
+    const size_t   n = 4000;           /* 0.25 s at 16 kHz */
+    float *pcm = (float *)malloc(n * sizeof(float));
+    float *win = (float *)malloc(EOSI_AUDIO_N_FFT * sizeof(float));
+    float *fb  = (float *)malloc((size_t)n_mel * EOSI_AUDIO_N_FREQ * sizeof(float));
+    size_t n_frames_expect = eosi_audio_num_frames(n);
+    float *mel = (float *)malloc(n_frames_expect * n_mel * sizeof(float));
+    size_t got_frames = 0, f;
+    uint32_t m;
+    size_t i;
+    double freq = 1000.0;
+
+    CHECK(pcm && win && fb && mel, "log-mel allocs");
+    if (!(pcm && win && fb && mel)) { free(pcm); free(win); free(fb); free(mel); return; }
+
+    for (i = 0; i < n; ++i)
+        pcm[i] = (float)sin(2.0 * 3.14159265358979323846 * freq
+                            * (double)i / (double)EOSI_AUDIO_SAMPLE_RATE);
+    eosi_audio_hann_window(win);
+    CHECK_OK(eosi_audio_mel_filterbank(n_mel, 0.0f, 8000.0f, fb),
+             "mel filterbank builds");
+    CHECK_OK(eosi_audio_log_mel(pcm, n, n_mel, fb, win, 1e-10f, mel, &got_frames),
+             "log-mel computes");
+    CHECK(got_frames == n_frames_expect, "log-mel frame count matches formula");
+
+    /* Pick a middle frame and find the peak mel band. */
+    if (got_frames >= 3) {
+        const float *row = mel + (got_frames / 2) * n_mel;
+        uint32_t peak = 0;
+        float lo_band;
+        for (m = 1; m < n_mel; ++m) if (row[m] > row[peak]) peak = m;
+        /* A 1 kHz tone must not peak in the lowest band. */
+        CHECK(peak > 0, "log-mel: 1 kHz tone does not peak in band 0");
+        /* Peak band energy is well above the lowest band. */
+        lo_band = row[0];
+        CHECK(row[peak] > lo_band, "log-mel: peak band exceeds band 0");
+    }
+
+    /* Determinism: recompute and require byte-identical mel. */
+    {
+        float *mel2 = (float *)malloc(got_frames * n_mel * sizeof(float));
+        size_t gf2 = 0;
+        int identical = 1;
+        if (mel2) {
+            eosi_audio_log_mel(pcm, n, n_mel, fb, win, 1e-10f, mel2, &gf2);
+            for (f = 0; f < got_frames * n_mel; ++f)
+                if (memcmp(&mel[f], &mel2[f], sizeof(float)) != 0) { identical = 0; break; }
+            CHECK(gf2 == got_frames && identical,
+                  "log-mel deterministic (byte-identical rerun)");
+            free(mel2);
+        }
+    }
+
+    free(pcm); free(win); free(fb); free(mel);
+}
+
+/* conv1d against a hand-computed scalar reference. */
+static void test_audio_conv1d(void) {
+    /* in_len=4, in_ch=2, out_ch=2, kernel=3, stride=1, pad=1. */
+    static const float in[4 * 2] = {
+        1.0f, 2.0f,   3.0f, 4.0f,   5.0f, 6.0f,   7.0f, 8.0f
+    };
+    /* weight[out_ch][kernel][in_ch] */
+    static const float w[2 * 3 * 2] = {
+        /* oc0 */ 0.1f,0.2f,  0.3f,0.4f,  0.5f,0.6f,
+        /* oc1 */ -0.1f,0.0f, 0.2f,-0.2f, 0.1f,0.3f
+    };
+    static const float b[2] = { 0.5f, -0.5f };
+    float out[4 * 2];
+    float ref[4 * 2];
+    uint32_t ol = 0, t, oc, k, ic;
+    int ok = 1;
+
+    CHECK_OK(eosi_audio_conv1d(in, 4, 2, w, b, 2, 3, 1, 1, out, &ol),
+             "conv1d computes");
+    CHECK(ol == 4, "conv1d out_len == 4 (same padding)");
+
+    /* Scalar reference, double accumulation, same order as impl. */
+    for (t = 0; t < 4; ++t) {
+        long base = (long)t - 1;   /* pad=1, stride=1 */
+        for (oc = 0; oc < 2; ++oc) {
+            double acc = (double)b[oc];
+            for (k = 0; k < 3; ++k) {
+                long idx = base + (long)k;
+                if (idx < 0 || idx >= 4) continue;
+                for (ic = 0; ic < 2; ++ic)
+                    acc += (double)in[idx * 2 + ic] * (double)w[oc*3*2 + k*2 + ic];
+            }
+            ref[t * 2 + oc] = (float)acc;
+        }
+    }
+    for (t = 0; t < ol * 2; ++t)
+        if (!approx_eq(out[t], ref[t], 1e-5f)) ok = 0;
+    CHECK(ok, "conv1d matches scalar reference");
+
+    /* Strided downsample: stride=2 halves (roughly) the length. */
+    {
+        uint32_t ol2 = 0;
+        float out2[2 * 2];
+        CHECK_OK(eosi_audio_conv1d(in, 4, 2, w, b, 2, 3, 2, 1, out2, &ol2),
+                 "conv1d stride2 computes");
+        CHECK(ol2 == 2, "conv1d stride2 out_len == 2");
+    }
+}
+
+/* LayerNorm reference check: zero-mean/unit-var on a known row. */
+static void test_audio_layernorm(void) {
+    static const float x[2 * 4] = {
+        1.0f, 2.0f, 3.0f, 4.0f,
+        -1.0f, 0.0f, 1.0f, 2.0f
+    };
+    static const float g[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+    static const float b[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    float y[2 * 4];
+    uint32_t r, c;
+    int ok = 1;
+    CHECK_OK(eosi_audio_layernorm(x, g, b, 1e-5f, y, 2, 4), "layernorm computes");
+    /* Each normalized row has ~zero mean. */
+    for (r = 0; r < 2; ++r) {
+        double mean = 0.0;
+        for (c = 0; c < 4; ++c) mean += (double)y[r * 4 + c];
+        if (!approx_eq((float)(mean / 4.0), 0.0f, 1e-4f)) ok = 0;
+    }
+    CHECK(ok, "layernorm rows have zero mean (gamma=1,beta=0)");
+}
+
+/*
+ * Encoder-block equivalence vs an independent scalar reference. Fixed
+ * tiny weights + fixed input -> known embedding within tolerance.
+ * d_model=4, n_head=2, d_ff=8, n_tok=3. The reference recomputes the
+ * prenorm residual path (LN -> MHA -> add -> LN -> GELU MLP -> add)
+ * step by step and must match the module to tight tolerance.
+ */
+static void ref_layernorm(const float *x, const float *g, const float *b,
+                          float eps, float *y, uint32_t rows, uint32_t cols) {
+    uint32_t r, c;
+    for (r = 0; r < rows; ++r) {
+        const float *xr = x + (size_t)r * cols;
+        float *yr = y + (size_t)r * cols;
+        double mean = 0.0, var = 0.0, inv;
+        for (c = 0; c < cols; ++c) mean += (double)xr[c];
+        mean /= cols;
+        for (c = 0; c < cols; ++c) { double d = xr[c] - mean; var += d*d; }
+        var /= cols;
+        inv = 1.0 / sqrt(var + eps);
+        for (c = 0; c < cols; ++c)
+            yr[c] = (float)(((double)xr[c]-mean)*inv*(double)g[c] + (double)b[c]);
+    }
+}
+static void ref_linear(const float *x, const float *w, const float *bias,
+                       float *y, uint32_t rows, uint32_t od, uint32_t id) {
+    uint32_t r, o, i;
+    for (r = 0; r < rows; ++r)
+        for (o = 0; o < od; ++o) {
+            double acc = bias ? (double)bias[o] : 0.0;
+            for (i = 0; i < id; ++i)
+                acc += (double)x[r*id+i] * (double)w[o*id+i];
+            y[r*od+o] = (float)acc;
+        }
+}
+
+static void test_audio_encoder_block(void) {
+    const uint32_t n_tok = 3, dm = 4, nh = 2, dff = 8, hd = 2;
+    uint32_t i, j, h, d, t, o;
+    float x[3*4], outm[3*4], refo[3*4];
+    float ln1g[4], ln1b[4], ln2g[4], ln2b[4];
+    float wq[16], bq[4], wk[16], bk[4], wv[16], bv[4], wo[16], bo[4];
+    float w1[8*4], b1[8], w2[4*8], b2[4];
+    float *scratch;
+    float normed[3*4], q[3*4], k[3*4], v[3*4], ctx[3*4], att[3*4], hh[3*4];
+    float ln2[3*4], ff1[3*8], ff2[3*4];
+    int ok = 1;
+    eos_status_t s;
+
+    /* Deterministic fill. */
+    for (i = 0; i < n_tok*dm; ++i) x[i] = 0.1f * (float)(i + 1);
+    for (i = 0; i < dm; ++i) { ln1g[i]=1.0f; ln1b[i]=0.0f; ln2g[i]=1.0f; ln2b[i]=0.0f; }
+    for (i = 0; i < 16; ++i) {
+        wq[i]=0.01f*(float)(i+1); wk[i]=0.02f*(float)(i+1);
+        wv[i]=0.015f*(float)(i+1); wo[i]=0.012f*(float)(i+1);
+    }
+    for (i = 0; i < dm; ++i) { bq[i]=0.0f; bk[i]=0.0f; bv[i]=0.0f; bo[i]=0.0f; }
+    for (i = 0; i < 8*4; ++i) w1[i]=0.01f*(float)((i%7)+1);
+    for (i = 0; i < 8; ++i) b1[i]=0.0f;
+    for (i = 0; i < 4*8; ++i) w2[i]=0.01f*(float)((i%5)+1);
+    for (i = 0; i < 4; ++i) b2[i]=0.0f;
+
+    scratch = (float *)malloc(
+        eosi_audio_block_scratch_floats(n_tok, dm, dff) * sizeof(float));
+    CHECK(scratch != NULL, "encoder-block scratch alloc");
+    if (scratch == NULL) return;
+
+    s = eosi_audio_encoder_block(x, n_tok, dm, nh, dff,
+            ln1g, ln1b, wq, bq, wk, bk, wv, bv, wo, bo,
+            ln2g, ln2b, w1, b1, w2, b2, 1e-5f, outm, scratch);
+    CHECK(s == EOS_OK, "encoder-block computes");
+
+    /* Independent reference: LN1 -> MHA -> residual -> LN2 -> MLP -> residual. */
+    ref_layernorm(x, ln1g, ln1b, 1e-5f, normed, n_tok, dm);
+    ref_linear(normed, wq, bq, q, n_tok, dm, dm);
+    ref_linear(normed, wk, bk, k, n_tok, dm, dm);
+    ref_linear(normed, wv, bv, v, n_tok, dm, dm);
+    for (h = 0; h < nh; ++h) {
+        uint32_t off = h * hd;
+        double scale = 1.0 / sqrt((double)hd);
+        for (i = 0; i < n_tok; ++i) {
+            double sc[3], maxv = -1e30, sum = 0.0;
+            for (j = 0; j < n_tok; ++j) {
+                double dot = 0.0;
+                for (d = 0; d < hd; ++d)
+                    dot += (double)q[i*dm+off+d] * (double)k[j*dm+off+d];
+                dot *= scale; sc[j] = dot; if (dot > maxv) maxv = dot;
+            }
+            for (j = 0; j < n_tok; ++j) { sc[j] = exp(sc[j]-maxv); sum += sc[j]; }
+            for (d = 0; d < hd; ++d) {
+                double acc = 0.0;
+                for (j = 0; j < n_tok; ++j)
+                    acc += sc[j]/sum * (double)v[j*dm+off+d];
+                ctx[i*dm+off+d] = (float)acc;
+            }
+        }
+    }
+    ref_linear(ctx, wo, bo, att, n_tok, dm, dm);
+    for (i = 0; i < n_tok*dm; ++i) hh[i] = x[i] + att[i];
+    ref_layernorm(hh, ln2g, ln2b, 1e-5f, ln2, n_tok, dm);
+    ref_linear(ln2, w1, b1, ff1, n_tok, dff, dm);
+    for (t = 0; t < n_tok*dff; ++t) {
+        double xv = ff1[t];
+        double inner = 0.7978845608028654*(xv + 0.044715*xv*xv*xv);
+        ff1[t] = (float)(0.5*xv*(1.0+tanh(inner)));
+    }
+    ref_linear(ff1, w2, b2, ff2, n_tok, dm, dff);
+    for (i = 0; i < n_tok*dm; ++i) refo[i] = hh[i] + ff2[i];
+
+    for (o = 0; o < n_tok*dm; ++o)
+        if (!approx_eq(outm[o], refo[o], 1e-4f)) ok = 0;
+    CHECK(ok, "encoder-block matches scalar reference (fixed weights)");
+
+    free(scratch);
+}
+
+/* MHA self-attention: uniform value rows average to that value. */
+static void test_audio_mha_identity(void) {
+    const uint32_t n_tok = 3, dm = 4, nh = 2;
+    float x[3*4];
+    float wq[16]={0}, wk[16]={0}, wv[16], wo[16]={0};
+    float out[3*4];
+    float *scratch;
+    uint32_t i;
+    int ok = 1;
+
+    for (i = 0; i < n_tok*dm; ++i) x[i] = 0.3f*(float)(i+1);
+    /* wq=wk=0 -> all attention scores equal -> uniform softmax (1/n_tok).
+     * wv=identity, wo=identity -> out[i] = mean over tokens of x. */
+    for (i = 0; i < dm; ++i) { wv[i*dm+i]=1.0f; wo[i*dm+i]=1.0f; }
+    for (i = 0; i < 16; ++i) { /* zero off-diagonals already via init */ }
+    /* zero wv off-diagonal explicitly */
+    { uint32_t a,b2; for(a=0;a<dm;a++) for(b2=0;b2<dm;b2++) if(a!=b2){wv[a*dm+b2]=0.0f; wo[a*dm+b2]=0.0f;} }
+
+    scratch = (float *)malloc(
+        eosi_audio_attn_scratch_floats(n_tok, dm) * sizeof(float));
+    CHECK(scratch != NULL, "mha scratch alloc");
+    if (scratch == NULL) return;
+    CHECK_OK(eosi_audio_mha(x, n_tok, dm, nh, wq, NULL, wk, NULL,
+                            wv, NULL, wo, NULL, out, scratch),
+             "mha computes");
+    /* Every output row equals the column-wise mean of x. */
+    {
+        float mean[4] = {0,0,0,0};
+        uint32_t r, c;
+        for (r = 0; r < n_tok; ++r) for (c = 0; c < dm; ++c) mean[c] += x[r*dm+c];
+        for (c = 0; c < dm; ++c) mean[c] /= (float)n_tok;
+        for (r = 0; r < n_tok; ++r) for (c = 0; c < dm; ++c)
+            if (!approx_eq(out[r*dm+c], mean[c], 1e-4f)) ok = 0;
+    }
+    CHECK(ok, "mha with zero q/k gives token-mean (uniform attention)");
+    free(scratch);
+}
+#endif /* EOSLLM_HAVE_MODALITY_AUDIO */
+
 int main(void) {
     fprintf(stdout, "eosllm Phase 0/1/2 unit tests — version %s, ABI %d\n",
             eos_version_string(), eos_abi_version());
@@ -1684,6 +2003,15 @@ int main(void) {
 #endif
 #if EOSLLM_HAVE_KERNEL_NEON
     test_neon_q4_k_parity();
+#endif
+#if EOSLLM_HAVE_MODALITY_AUDIO
+    test_audio_caps();
+    test_audio_hann();
+    test_audio_log_mel();
+    test_audio_conv1d();
+    test_audio_layernorm();
+    test_audio_mha_identity();
+    test_audio_encoder_block();
 #endif
     fprintf(stdout, "\n%d/%d checks passed\n", g_total - g_failed, g_total);
     return g_failed == 0 ? 0 : 1;

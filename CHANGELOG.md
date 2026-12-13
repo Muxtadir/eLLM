@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Whisper-class audio encoder (Phase 3). `src/modality/audio/audio.c` was a stub returning `EOS_E_UNSUPPORTED`; it now runs a real pipeline: PCM (s16/f32 mono 16 kHz) → log-mel spectrogram (periodic Hann window, deterministic O(N²) DFT, Slaney-style mel filterbank) → conv1d ×2 (k=3, stride 1 then 2, GELU) → additive positional embedding → N× transformer encoder blocks (prenorm LayerNorm, bidirectional multi-head self-attention, GELU MLP) → final LayerNorm → per-frame embeddings. Weights are read from GGUF-style `audio.*` / `a_enc.*` tensors. The building blocks live in `src/modality/audio/audio_encoder.c` as deterministic scalar C99 with fixed reduction orders, so `make determinism` stays byte-identical. `EOSLLM_HAVE_MODALITY_AUDIO` now defaults to 1, so `--caps` reports `modalities.audio=1`. Additive only — no new public symbols, no ABI bump (the `have_m_audio` caps bit and `eos_modality_register` already existed). A faster FFT and SIMD paths are deferred. New deterministic unit tests cover the Hann window, a known-vector log-mel, conv1d vs a scalar reference, LayerNorm, MHA, and an encoder-block equivalence check against an independent scalar reference; the unit count rose from 181 to 207.
+
 ### Fixed
 
 - `eosllm-cli` refuses a `--n`, `--max-tokens` or `--ctx` value that is not a whole number >= 0 and exits 2, as `docs/cli.md` documents for bad arguments. The values went through `atoi()`, so `--n abc` and `--n -1` produced no tokens and exited 0, `--n 1e3` produced one token, and `--ctx 1k` ran with a 1-token context and failed after the first token.

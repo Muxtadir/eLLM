@@ -230,6 +230,7 @@ SRC := \
   src/modality/text/text.c \
   src/modality/vision/vision.c \
   src/modality/audio/audio.c \
+  src/modality/audio/audio_encoder.c \
   src/modality/fusion.c \
   src/modality/register_all.c \
   src/tokenizer/bpe.c \
