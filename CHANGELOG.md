@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Speculative decoding scheduler (`"speculative"`, `EOSLLM_HAVE_SCHED_SPECULATIVE`, ON by default; `eos_caps().have_s_speculative`). A draft model proposes `K` tokens ahead and the main model verifies them, accepting the longest matching prefix and emitting its own correction at the first mismatch. Under greedy main-model decoding the emitted token stream is identical, token-for-token, to plain greedy — speculation changes only how many main-model steps a batched backend can fuse, never the result. New additive `eos_session_params_t` fields `draft_model` (NULL ⇒ the main model drafts for itself) and `spec_lookahead` (`K`, 0 ⇒ default 4, clamped to `EOS_SPEC_MAX_LOOKAHEAD`), carved out of the former `_reserved` block with the struct size unchanged. Linear K-token speculation; multi-token tree speculation and cross-round draft-KV reuse (needs a rewindable KV cache) are deferred. `src/sched/speculative.c` was previously a stub returning `EOS_E_UNSUPPORTED`.
+
 ### Fixed
 
 - `eosllm-cli` refuses a `--n`, `--max-tokens` or `--ctx` value that is not a whole number >= 0 and exits 2, as `docs/cli.md` documents for bad arguments. The values went through `atoi()`, so `--n abc` and `--n -1` produced no tokens and exited 0, `--n 1e3` produced one token, and `--ctx 1k` ran with a 1-token context and failed after the first token.

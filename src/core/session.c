@@ -24,6 +24,7 @@ struct eos_session {
     eos_backend_ops_t           ops;        /* dispatched per-op table */
 
     eosi_text_t                *text;       /* active text decoder */
+    eosi_text_t                *draft_text; /* speculative draft decoder (or NULL) */
     void                       *tok_state;  /* tokenizer state */
     const eos_tokenizer_vt_t   *tok_vt;
     void                       *sched_state;
@@ -181,6 +182,35 @@ eos_status_t eos_session_open(eos_model_t                *model,
             }
             eosi_greedy_attach(s->sched_state, s->text, logits);
         }
+        if (s->text != NULL && strcmp(s->sched_vt->name, "speculative") == 0) {
+            float   *main_logits  = (float *)eosi_alloc(
+                                        s->text->n_vocab * sizeof(float), 16);
+            float   *draft_logits = (float *)eosi_alloc(
+                                        s->text->n_vocab * sizeof(float), 16);
+            uint32_t K = (s->params.spec_lookahead != 0)
+                             ? s->params.spec_lookahead : 4u;
+            if (K > EOS_SPEC_MAX_LOOKAHEAD) K = EOS_SPEC_MAX_LOOKAHEAD;
+            if (main_logits == NULL || draft_logits == NULL) {
+                eosi_free(main_logits); eosi_free(draft_logits);
+                EOSI_LOG_ERROR("session_open: alloc failed for speculative "
+                               "logits buffers");
+                eos_session_close(s); return EOS_E_OUT_OF_MEMORY;
+            }
+            /* Optional separate draft decoder (its own KV cache). When
+             * absent the scheduler drafts with the main model at K=1. */
+            if (s->params.draft_model != NULL) {
+                rc = eosi_text_open(s->params.draft_model, &s->ops,
+                                    s->params.max_context, &s->draft_text);
+                if (rc != EOS_OK && rc != EOS_E_UNSUPPORTED) {
+                    eosi_free(main_logits); eosi_free(draft_logits);
+                    EOSI_LOG_ERROR("session_open: draft text decoder open "
+                                   "failed");
+                    eos_session_close(s); return rc;
+                }
+            }
+            eosi_speculative_attach(s->sched_state, s->text, s->draft_text,
+                                    main_logits, draft_logits, K);
+        }
     }
 
     *out_session = s;
@@ -223,6 +253,10 @@ eos_status_t eos_session_feed(eos_session_t      *session,
                 eos_status_t r = eosi_text_step(session->text,
                                                 session->pending_token,
                                                 throwaway);
+                if (r == EOS_OK && session->draft_text != NULL) {
+                    r = eosi_text_step(session->draft_text,
+                                       session->pending_token, throwaway);
+                }
                 if (r != EOS_OK) {
                     eosi_free(throwaway); eosi_free(ids); return r;
                 }
@@ -230,6 +264,11 @@ eos_status_t eos_session_feed(eos_session_t      *session,
             }
             for (i = 0; i + 1 < n; ++i) {
                 eos_status_t r = eosi_text_step(session->text, ids[i], throwaway);
+                /* Keep the draft decoder's KV cache in lockstep so its
+                 * position matches the main model's for verification. */
+                if (r == EOS_OK && session->draft_text != NULL) {
+                    r = eosi_text_step(session->draft_text, ids[i], throwaway);
+                }
                 if (r != EOS_OK) {
                     eosi_free(throwaway); eosi_free(ids); return r;
                 }
@@ -239,7 +278,12 @@ eos_status_t eos_session_feed(eos_session_t      *session,
         session->pending_token = ids[n - 1];
         session->has_pending   = 1;
         if (session->sched_state != NULL) {
-            eosi_greedy_seed(session->sched_state, ids[n - 1]);
+            if (session->sched_vt != NULL &&
+                strcmp(session->sched_vt->name, "speculative") == 0) {
+                eosi_speculative_seed(session->sched_state, ids[n - 1]);
+            } else {
+                eosi_greedy_seed(session->sched_state, ids[n - 1]);
+            }
         }
         eosi_free(ids);
     }
@@ -293,6 +337,9 @@ void eos_session_close(eos_session_t *session) {
     }
     if (session->text != NULL) {
         eosi_text_close(session->text);
+    }
+    if (session->draft_text != NULL) {
+        eosi_text_close(session->draft_text);
     }
     eosi_free(session);
 }

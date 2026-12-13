@@ -133,6 +133,7 @@ host build.
 | `EOSLLM_HAVE_SCHED_GREEDY`      | ON      | Single-stream greedy scheduler.                   |
 | `EOSLLM_HAVE_SCHED_DEADLINE`    | OFF     | Deadline-driven real-time scheduler.              |
 | `EOSLLM_HAVE_SCHED_BATCHED`     | OFF     | Continuous batching with paged KV.                |
+| `EOSLLM_HAVE_SCHED_SPECULATIVE` | ON      | Draft/verify speculative decoding (greedy-exact). |
 
 ## Roadmap
 

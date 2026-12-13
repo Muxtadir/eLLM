@@ -129,9 +129,10 @@ typedef struct eos_caps {
     unsigned have_f_gguf     : 1;
 
     /* Schedulers */
-    unsigned have_s_greedy   : 1;
-    unsigned have_s_deadline : 1;
-    unsigned have_s_batched  : 1;
+    unsigned have_s_greedy       : 1;
+    unsigned have_s_deadline     : 1;
+    unsigned have_s_batched      : 1;
+    unsigned have_s_speculative  : 1;
 
     /* On-disk format max version supported. 0 if no format compiled in. */
     uint16_t eosm_max_version;
@@ -240,9 +241,38 @@ typedef struct eos_session_params {
     /* Name of the scheduler policy to use; NULL ⇒ "greedy". */
     const char *scheduler;
 
+    /*
+     * Speculative decoding (scheduler == "speculative"). The draft is
+     * a small, cheap model that proposes `spec_lookahead` tokens ahead;
+     * the main model (this session's `model`) verifies them in order
+     * and accepts the longest greedy-matching prefix, correcting the
+     * first mismatch. Under greedy main-model decoding the verified
+     * output is identical to plain greedy — speculation only changes
+     * speed, never the token stream.
+     *
+     * These fields are additive: they were carved out of the former
+     * `_reserved[16]` block, so a host that zero-initializes the struct
+     * (the documented contract) gets the defaults below and keeps
+     * working. Ignored by every non-speculative scheduler.
+     *
+     *   draft_model    — model handle for the draft; NULL ⇒ the main
+     *                    model is used as its own draft (a valid,
+     *                    if pointless, configuration useful for tests
+     *                    and for proving greedy-equivalence).
+     *   spec_lookahead — K, the number of tokens the draft proposes per
+     *                    verification round; 0 ⇒ default (4). Clamped
+     *                    to EOS_SPEC_MAX_LOOKAHEAD.
+     */
+    eos_model_t *draft_model;
+    uint32_t     spec_lookahead;
+
     /* Reserved. */
-    uint8_t  _reserved[16];
+    uint8_t  _reserved[4];
 } eos_session_params_t;
+
+/* Upper bound on speculative lookahead K (keeps per-round scratch
+ * bounded and the verification loop O(K)). */
+#define EOS_SPEC_MAX_LOOKAHEAD 16u
 
 /* Opens a session against a model. Single allocation site for the arena. */
 eos_status_t eos_session_open(eos_model_t                *model,

@@ -19,6 +19,7 @@
 #include "core/internal.h"
 #include "core/model_internal.h"
 #include "format/eosm/eosm_internal.h"
+#include "sched/sched_internal.h"
 #if EOSLLM_HAVE_KERNEL_AVX2
 #include "kernels/avx2/avx2_internal.h"
 #endif
@@ -84,6 +85,11 @@ static void test_version_and_caps(void) {
     CHECK(caps.have_t_bpe    == 1,           "bpe tokenizer compiled in");
     CHECK(caps.have_m_text   == 1,           "text modality compiled in");
     CHECK(caps.have_s_greedy == 1,           "greedy scheduler compiled in");
+#if EOSLLM_HAVE_SCHED_SPECULATIVE
+    CHECK(caps.have_s_speculative == 1,      "speculative scheduler compiled in");
+#else
+    CHECK(caps.have_s_speculative == 0,      "speculative scheduler NOT compiled in");
+#endif
 
     /* AR contract: runtime_bits must agree with eos_backend_available
      * for every covered backend. The compile-time bit is necessary
@@ -1648,6 +1654,188 @@ static void test_jsonl_protocol_shape(void) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Speculative decoding: provider-based accept/reject logic            */
+/* ------------------------------------------------------------------ */
+
+/*
+ * A synthetic logits provider. It is a deterministic greedy decoder:
+ * given input token t it writes logits whose argmax is next[t], so the
+ * token stream it produces is fully controllable from the test. It
+ * carries no hidden state beyond `next`, which is exactly what we want
+ * to reason about accept/reject without a transformer or a model file.
+ */
+#define SPEC_VOCAB 8u
+
+typedef struct {
+    const uint32_t *next;   /* next[t] = argmax after feeding t, size SPEC_VOCAB */
+} spec_mock_t;
+
+static eos_status_t spec_mock_step(void *ctx, uint32_t in_token,
+                                   float *out_logits) {
+    spec_mock_t *m = (spec_mock_t *)ctx;
+    uint32_t i, win;
+    if (in_token >= SPEC_VOCAB) return EOS_E_INVALID_ARG;
+    win = m->next[in_token];
+    for (i = 0; i < SPEC_VOCAB; ++i) out_logits[i] = 0.0f;
+    out_logits[win] = 1.0f;   /* unique maximum ⇒ deterministic argmax */
+    return EOS_OK;
+}
+
+/* Reference: plain greedy decoding of `next`, n tokens from seed. */
+static void spec_plain_greedy(const uint32_t *next, uint32_t seed,
+                              uint32_t n, uint32_t *out) {
+    uint32_t i, feed = seed;
+    for (i = 0; i < n; ++i) { out[i] = next[feed]; feed = out[i]; }
+}
+
+static void test_speculative(void) {
+    float draft_logits[SPEC_VOCAB];
+    float main_logits[SPEC_VOCAB];
+    uint32_t out[EOS_SPEC_MAX_LOOKAHEAD + 1];
+    uint32_t ref[EOS_SPEC_MAX_LOOKAHEAD + 1];
+    uint32_t n_out = 0, accepted = 0;
+    eos_status_t s;
+
+    /* A simple greedy chain: t -> (t+1) mod VOCAB. From seed 0 the
+     * stream is 1,2,3,4,5,6,7,0,1,... */
+    static const uint32_t chain[SPEC_VOCAB] = { 1, 2, 3, 4, 5, 6, 7, 0 };
+    spec_mock_t main_m = { chain };
+
+    /* -- (a) EQUIVALENCE: same model as its own draft ------------- */
+    {
+        spec_mock_t draft_m = { chain };
+        eosi_spec_lp_t draft = { &draft_m, SPEC_VOCAB, spec_mock_step };
+        eosi_spec_lp_t main_lp = { &main_m, SPEC_VOCAB, spec_mock_step };
+        uint32_t K = 4;
+
+        s = eosi_spec_run(&draft, &main_lp, 0u, K,
+                          draft_logits, main_logits, out, &n_out, &accepted);
+        CHECK(s == EOS_OK, "spec: equivalence round returns OK");
+        /* Whole draft matches ⇒ K accepted + 1 bonus = K+1 tokens. */
+        CHECK(accepted == K, "spec: self-draft accepts all K proposals");
+        CHECK(n_out == K + 1, "spec: self-draft emits K+1 tokens (bonus)");
+        spec_plain_greedy(chain, 0u, n_out, ref);
+        {
+            uint32_t i; int eq = 1;
+            for (i = 0; i < n_out; ++i) if (out[i] != ref[i]) eq = 0;
+            CHECK(eq, "spec: self-draft output == plain greedy, token-for-token");
+        }
+    }
+
+    /* -- (a') EQUIVALENCE over many rounds, driving the stream ---- */
+    {
+        spec_mock_t draft_m = { chain };
+        eosi_spec_lp_t draft = { &draft_m, SPEC_VOCAB, spec_mock_step };
+        eosi_spec_lp_t main_lp = { &main_m, SPEC_VOCAB, spec_mock_step };
+        uint32_t seed = 0, total = 0, i;
+        uint32_t stream[32];
+        uint32_t full_ref[32];
+        int eq = 1;
+        while (total < 20) {
+            s = eosi_spec_run(&draft, &main_lp, seed, 3u,
+                              draft_logits, main_logits, out, &n_out, &accepted);
+            if (s != EOS_OK) break;
+            for (i = 0; i < n_out && total < 32; ++i) stream[total++] = out[i];
+            seed = out[n_out - 1];
+        }
+        CHECK(s == EOS_OK, "spec: multi-round equivalence returns OK");
+        spec_plain_greedy(chain, 0u, total, full_ref);
+        for (i = 0; i < total; ++i) if (stream[i] != full_ref[i]) eq = 0;
+        CHECK(eq, "spec: multi-round stream == plain greedy, token-for-token");
+    }
+
+    /* -- (b) PARTIAL REJECT: draft mismatches after J tokens ------ */
+    {
+        /*
+         * Draft agrees with main for the first J=2 proposals then
+         * diverges. Main chain from seed 0 is 1,2,3,4. Draft chain:
+         * 0->1 (match), 1->2 (match), 2->9?… keep in-vocab: 2->5
+         * (mismatch vs main's 3). So exactly 2 accepted, correction=3.
+         */
+        static const uint32_t draft_chain[SPEC_VOCAB] =
+            { 1, 2, 5, 4, 5, 6, 7, 0 };
+        spec_mock_t draft_m = { draft_chain };
+        eosi_spec_lp_t draft = { &draft_m, SPEC_VOCAB, spec_mock_step };
+        eosi_spec_lp_t main_lp = { &main_m, SPEC_VOCAB, spec_mock_step };
+
+        s = eosi_spec_run(&draft, &main_lp, 0u, 4u,
+                          draft_logits, main_logits, out, &n_out, &accepted);
+        CHECK(s == EOS_OK, "spec: partial-reject round returns OK");
+        CHECK(accepted == 2, "spec: accepts exactly J=2 matching proposals");
+        /* On mismatch, the correction is emitted and the round stops:
+         * J accepted + 1 correction = 3 tokens. */
+        CHECK(n_out == 3, "spec: partial-reject emits J+1 tokens");
+        /* Emitted tokens are still exactly greedy's: 1,2,3. */
+        spec_plain_greedy(chain, 0u, n_out, ref);
+        {
+            uint32_t i; int eq = 1;
+            for (i = 0; i < n_out; ++i) if (out[i] != ref[i]) eq = 0;
+            CHECK(eq, "spec: partial-reject output == plain greedy (correction right)");
+        }
+    }
+
+    /* -- (b') IMMEDIATE REJECT at position 0 ---------------------- */
+    {
+        /* Draft's first proposal already differs from main's. */
+        static const uint32_t draft_chain[SPEC_VOCAB] =
+            { 7, 2, 3, 4, 5, 6, 0, 1 };
+        spec_mock_t draft_m = { draft_chain };
+        eosi_spec_lp_t draft = { &draft_m, SPEC_VOCAB, spec_mock_step };
+        eosi_spec_lp_t main_lp = { &main_m, SPEC_VOCAB, spec_mock_step };
+
+        s = eosi_spec_run(&draft, &main_lp, 0u, 4u,
+                          draft_logits, main_logits, out, &n_out, &accepted);
+        CHECK(s == EOS_OK, "spec: immediate-reject round returns OK");
+        CHECK(accepted == 0, "spec: immediate reject accepts 0 proposals");
+        CHECK(n_out == 1 && out[0] == 1u,
+              "spec: immediate reject emits exactly greedy's one token");
+    }
+
+    /* -- (c) argument validation ---------------------------------- */
+    {
+        spec_mock_t draft_m = { chain };
+        eosi_spec_lp_t draft = { &draft_m, SPEC_VOCAB, spec_mock_step };
+        eosi_spec_lp_t main_lp = { &main_m, SPEC_VOCAB, spec_mock_step };
+        CHECK(eosi_spec_run(&draft, &main_lp, 0u, 0u, draft_logits,
+                            main_logits, out, &n_out, &accepted)
+                  == EOS_E_INVALID_ARG, "spec: K=0 rejected");
+        CHECK(eosi_spec_run(&draft, &main_lp, 0u,
+                            EOS_SPEC_MAX_LOOKAHEAD + 1u, draft_logits,
+                            main_logits, out, &n_out, &accepted)
+                  == EOS_E_INVALID_ARG, "spec: K over max rejected");
+        CHECK(eosi_spec_run(NULL, &main_lp, 0u, 2u, draft_logits,
+                            main_logits, out, &n_out, &accepted)
+                  == EOS_E_INVALID_ARG, "spec: NULL draft rejected");
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Speculative scheduler registry / caps                               */
+/* ------------------------------------------------------------------ */
+
+static void test_speculative_registry(void) {
+    eosi_registry_t *r = eosi_registry();
+    size_t i;
+    int found = 0;
+    for (i = 0; i < r->n_schedulers; ++i) {
+        if (r->schedulers[i]->name &&
+            strcmp(r->schedulers[i]->name, "speculative") == 0) {
+            found = 1;
+            CHECK(r->schedulers[i]->open  != NULL, "spec: scheduler has open");
+            CHECK(r->schedulers[i]->step  != NULL, "spec: scheduler has step");
+            CHECK(r->schedulers[i]->close != NULL, "spec: scheduler has close");
+        }
+    }
+#if EOSLLM_HAVE_SCHED_SPECULATIVE
+    CHECK(found == 1, "spec: 'speculative' is in the scheduler registry");
+    CHECK(eosi_speculative_init() == EOS_E_INVALID_ARG,
+          "spec: re-init after freeze rejected (not EOS_E_UNSUPPORTED)");
+#else
+    CHECK(found == 0, "spec: 'speculative' absent when not compiled in");
+#endif
+}
+
+/* ------------------------------------------------------------------ */
 
 int main(void) {
     fprintf(stdout, "eosllm Phase 0/1/2 unit tests — version %s, ABI %d\n",
@@ -1678,6 +1866,8 @@ int main(void) {
     test_backend_available();
     test_gguf_synthetic_roundtrip();
     test_jsonl_protocol_shape();
+    test_speculative();
+    test_speculative_registry();
 #if EOSLLM_HAVE_KERNEL_AVX2
     test_avx2_q4_k_parity();
     test_avx2_q4_k_int8_parity();

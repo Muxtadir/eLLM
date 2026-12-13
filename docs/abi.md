@@ -237,6 +237,10 @@ an issue before `v1.0.0` is tagged.
 - The `eos_modality_kind_t` enum.
 - The `eos_session_params_t` struct (zero-initialized; new fields
   appended; `_reserved` arrays absorb new bytes for one major cycle).
+  The `draft_model` and `spec_lookahead` fields (speculative decoding)
+  were added this way: carved out of `_reserved[16]` so a
+  zero-initialized struct keeps the previous size and behaviour, with
+  zero meaning "no separate draft model" and "default lookahead".
 - The `eos_caps_t` struct (additive; new bit-fields appended; `_reserved`
   bytes absorb new bytes for one major cycle).
 - The `EOS_CAPS_RT_*` masks.
