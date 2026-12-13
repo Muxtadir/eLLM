@@ -81,6 +81,13 @@ static void test_version_and_caps(void) {
     CHECK(caps.have_q_q4_k   == 1,           "q4_k quant is compiled in");
     CHECK(caps.have_q_q1_58  == 1,           "q1_58 quant is compiled in");
     CHECK(caps.have_f_gguf   == 1,           "gguf format reader compiled in");
+#if EOSLLM_HAVE_FORMAT_EOSM
+    CHECK(caps.have_f_eosm       == 1,       "eosm format compiled in");
+    CHECK(caps.eosm_max_version  == 1,       "eosm_max_version is 1 when eosm compiled in");
+#else
+    CHECK(caps.have_f_eosm       == 0,       "eosm format NOT compiled in");
+    CHECK(caps.eosm_max_version  == 0,       "eosm_max_version is 0 when eosm excluded");
+#endif
     CHECK(caps.have_t_bpe    == 1,           "bpe tokenizer compiled in");
     CHECK(caps.have_m_text   == 1,           "text modality compiled in");
     CHECK(caps.have_s_greedy == 1,           "greedy scheduler compiled in");

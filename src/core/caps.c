@@ -54,8 +54,17 @@ eos_status_t eos_caps(eos_caps_t *out) {
     out->have_s_deadline = (EOSLLM_HAVE_SCHED_DEADLINE != 0);
     out->have_s_batched  = (EOSLLM_HAVE_SCHED_BATCHED  != 0);
 
-    /* No on-disk format implementation exists in Phase 0. */
-    out->eosm_max_version = 0;
+    /*
+     * Highest .eosm on-disk format version this build can read AND
+     * write. The native .eosm v1 reader/writer/converter ship when
+     * EOSLLM_HAVE_FORMAT_EOSM is compiled in (see src/format/eosm/);
+     * a build with the format excluded reports 0 so callers can tell
+     * "no .eosm support" from "v1 support". The value mirrors
+     * EOSI_EOSM_VERSION in src/format/eosm/eosm_internal.h; bump both
+     * together on a format-version break (see docs/file_format.md §3,
+     * docs/abi.md).
+     */
+    out->eosm_max_version = (EOSLLM_HAVE_FORMAT_EOSM != 0) ? 1u : 0u;
 
     /*
      * Populate runtime-detected bits via eos_backend_available, which
