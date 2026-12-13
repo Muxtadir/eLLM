@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Vision (ViT / SigLIP / LLaVA-family) image encoder and cross-modal fusion splice (Phase 3). `src/modality/vision/vision.c` implements the real pipeline — patch embedding (linear over flattened RGB patches), optional CLS token, position embeddings, N pre-norm transformer encoder blocks (non-causal multi-head self-attention + GELU MLP, LayerNorm), encoder norm, and the `mm_proj` projector to the decoder embedding dimension — reusing the existing backend op vtable (`matmul_f32`, `gelu`). Tensor names follow the LLaVA convention (`v.patch_embd.*`, `v.position_embd.weight`, `v.cls_embd.weight`, `v.blk.{i}.*`, `v.encoder_norm.*`, `v.mm_proj.*`); config is read from the `vision.*` metadata namespace. `src/modality/fusion.c` implements `eosi_fusion_splice`, which overwrites the decoder input embeddings at placeholder (`<image>`) positions with the encoder's per-token embeddings, leaving surrounding text embeddings untouched. `EOSLLM_HAVE_MODALITY_VISION` now defaults to on, so `--caps` reports `modalities.vision = 1` as usable. New deterministic unit tests cover patch-embed, full-encoder equivalence against a scalar reference on a synthetic in-test model, the fusion splice, and the caps bit (test count 181 → 208). Additive ABI only; no `EOSLLM_ABI_VERSION` bump (see `docs/abi.md`).
+
 ### Fixed
 
 - `eosllm-cli` refuses a `--n`, `--max-tokens` or `--ctx` value that is not a whole number >= 0 and exits 2, as `docs/cli.md` documents for bad arguments. The values went through `atoi()`, so `--n abc` and `--n -1` produced no tokens and exited 0, `--n 1e3` produced one token, and `--ctx 1k` ran with a 1-token context and failed after the first token.

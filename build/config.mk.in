@@ -53,7 +53,7 @@ EOSLLM_HAVE_QUANT_CALIBRATED ?= 1
 # Modalities
 # ---------------------------------------------------------------------
 EOSLLM_HAVE_MODALITY_TEXT   ?= 1
-EOSLLM_HAVE_MODALITY_VISION ?= 0
+EOSLLM_HAVE_MODALITY_VISION ?= 1
 EOSLLM_HAVE_MODALITY_AUDIO  ?= 0
 
 # ---------------------------------------------------------------------

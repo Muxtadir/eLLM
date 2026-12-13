@@ -180,6 +180,16 @@ A model file declares which capabilities it requires; loading a file whose
 required capabilities are not in `eos_caps()` fails with
 `EOS_E_UNSUPPORTED` rather than silently misbehaving.
 
+`eos_caps_t.have_m_vision` now reports a *functional* ViT/SigLIP image
+encoder (patch-embed → transformer encoder → encoder norm → `mm_proj`
+cross-modal projector) plus the cross-modal fusion splice, not just a
+registration stub. This is an **additive** change: no public symbol,
+struct layout, or enum value changed, so `EOSLLM_ABI_VERSION` is not
+bumped. The encoder and the splice are driven through the existing
+`eos_modality_vt_t` registry and internal `eosi_*` entry points; the
+public `eos_session_feed()` wiring of image input lands in a later
+phase.
+
 ## What is **not** in the ABI
 
 - Internal headers under `src/` are not part of the ABI even if

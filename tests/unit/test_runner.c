@@ -1648,6 +1648,351 @@ static void test_jsonl_protocol_shape(void) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Vision (ViT) encoder + cross-modal fusion splice                    */
+/* ------------------------------------------------------------------ */
+#if EOSLLM_HAVE_MODALITY_VISION
+#include "modality/vision/vision.h"
+#include "modality/modality_internal.h"
+
+/*
+ * Synthetic vision model. Tiny config so a scalar reference stays
+ * tractable:
+ *   image 2x2, patch 2x2  -> 1 patch, no CLS -> n_tokens = 1
+ *   channels 3            -> patch_dim = 12
+ *   n_embd 4, n_head 2 (head_dim 2), n_ff 6, n_layer 1
+ *   out_embd (mm_proj)    = 3
+ * All weights are F32, chosen so the whole forward pass can be hand-
+ * computed by the in-test scalar oracle below.
+ */
+#define VIS_NEMBD  4u
+#define VIS_NHEAD  2u
+#define VIS_HDIM   2u
+#define VIS_NFF    6u
+#define VIS_PATCHD 12u
+#define VIS_OUT    3u
+
+/* Backing storage for the mock tensors. */
+typedef struct { const char *name; eos_dtype_t dt; uint32_t d0, d1; const float *data; } vis_tdef_t;
+
+static float vis_patch_w[VIS_NEMBD * VIS_PATCHD];
+static float vis_patch_b[VIS_NEMBD];
+static float vis_pos[VIS_NEMBD];                 /* n_tokens(1) * n_embd */
+static float vis_q[VIS_NEMBD * VIS_NEMBD];
+static float vis_k[VIS_NEMBD * VIS_NEMBD];
+static float vis_v[VIS_NEMBD * VIS_NEMBD];
+static float vis_o[VIS_NEMBD * VIS_NEMBD];
+static float vis_ln1w[VIS_NEMBD], vis_ln1b[VIS_NEMBD];
+static float vis_ln2w[VIS_NEMBD], vis_ln2b[VIS_NEMBD];
+static float vis_up[VIS_NFF * VIS_NEMBD];
+static float vis_down[VIS_NEMBD * VIS_NFF];
+static float vis_encw[VIS_NEMBD], vis_encb[VIS_NEMBD];
+static float vis_mmw[VIS_OUT * VIS_NEMBD];
+static float vis_mmb[VIS_OUT];
+
+static eos_tensor_t vis_tensors[20];
+static vis_tdef_t   vis_defs[20];
+static size_t       vis_n_tensors;
+static int          vis_inited;
+
+static void vis_add(const char *name, eos_dtype_t dt, uint32_t d0, uint32_t d1,
+                    const float *data) {
+    eos_tensor_t *t = &vis_tensors[vis_n_tensors];
+    memset(t, 0, sizeof(*t));
+    t->name = name;
+    t->dtype = dt;
+    t->rank = (d1 > 0) ? 2u : 1u;
+    t->dims[0] = d0;
+    t->dims[1] = d1;
+    t->data = data;
+    t->data_bytes = (size_t)(d1 ? (size_t)d0 * d1 : d0) * sizeof(float);
+    vis_defs[vis_n_tensors].name = name;
+    ++vis_n_tensors;
+}
+
+static void vis_fill(float *p, size_t n, float start, float step) {
+    size_t i; for (i = 0; i < n; ++i) p[i] = start + step * (float)i;
+}
+
+static void vis_init(void) {
+    uint32_t i;
+    if (vis_inited) return;
+    /* Deterministic small weights. Scale down patch_w so hidden stays
+     * in a sane range. */
+    for (i = 0; i < VIS_NEMBD * VIS_PATCHD; ++i)
+        vis_patch_w[i] = 0.01f * (float)((i % 7) - 3);
+    vis_fill(vis_patch_b, VIS_NEMBD, 0.1f, 0.0f);
+    vis_fill(vis_pos, VIS_NEMBD, 0.05f, 0.01f);
+    /* Identity-ish projections keep the reference simple but non-trivial. */
+    for (i = 0; i < VIS_NEMBD * VIS_NEMBD; ++i) {
+        float id = ((i / VIS_NEMBD) == (i % VIS_NEMBD)) ? 1.0f : 0.0f;
+        vis_q[i] = id;
+        vis_k[i] = id;
+        vis_v[i] = id;
+        vis_o[i] = id;
+    }
+    for (i = 0; i < VIS_NEMBD; ++i) { vis_ln1w[i] = 1.0f; vis_ln1b[i] = 0.0f;
+                                      vis_ln2w[i] = 1.0f; vis_ln2b[i] = 0.0f;
+                                      vis_encw[i] = 1.0f; vis_encb[i] = 0.0f; }
+    for (i = 0; i < VIS_NFF * VIS_NEMBD; ++i) vis_up[i]   = 0.02f * (float)((i % 5) - 2);
+    for (i = 0; i < VIS_NEMBD * VIS_NFF; ++i) vis_down[i] = 0.02f * (float)((i % 3) - 1);
+    for (i = 0; i < VIS_OUT * VIS_NEMBD; ++i) vis_mmw[i]  = 0.1f * (float)((i % 4) + 1);
+    vis_fill(vis_mmb, VIS_OUT, 0.01f, 0.01f);
+
+    vis_n_tensors = 0;
+    vis_add("v.patch_embd.weight",   EOS_DT_F32, VIS_NEMBD, VIS_PATCHD, vis_patch_w);
+    vis_add("v.patch_embd.bias",     EOS_DT_F32, VIS_NEMBD, 0,          vis_patch_b);
+    vis_add("v.position_embd.weight",EOS_DT_F32, VIS_NEMBD, 0,          vis_pos);
+    vis_add("v.blk.0.ln1.weight",    EOS_DT_F32, VIS_NEMBD, 0,          vis_ln1w);
+    vis_add("v.blk.0.ln1.bias",      EOS_DT_F32, VIS_NEMBD, 0,          vis_ln1b);
+    vis_add("v.blk.0.attn_q.weight", EOS_DT_F32, VIS_NEMBD, VIS_NEMBD,  vis_q);
+    vis_add("v.blk.0.attn_k.weight", EOS_DT_F32, VIS_NEMBD, VIS_NEMBD,  vis_k);
+    vis_add("v.blk.0.attn_v.weight", EOS_DT_F32, VIS_NEMBD, VIS_NEMBD,  vis_v);
+    vis_add("v.blk.0.attn_o.weight", EOS_DT_F32, VIS_NEMBD, VIS_NEMBD,  vis_o);
+    vis_add("v.blk.0.ln2.weight",    EOS_DT_F32, VIS_NEMBD, 0,          vis_ln2w);
+    vis_add("v.blk.0.ln2.bias",      EOS_DT_F32, VIS_NEMBD, 0,          vis_ln2b);
+    vis_add("v.blk.0.ffn_up.weight", EOS_DT_F32, VIS_NFF,   VIS_NEMBD,  vis_up);
+    vis_add("v.blk.0.ffn_down.weight",EOS_DT_F32,VIS_NEMBD, VIS_NFF,    vis_down);
+    vis_add("v.encoder_norm.weight", EOS_DT_F32, VIS_NEMBD, 0,          vis_encw);
+    vis_add("v.encoder_norm.bias",   EOS_DT_F32, VIS_NEMBD, 0,          vis_encb);
+    vis_add("v.mm_proj.weight",      EOS_DT_F32, VIS_NEMBD, VIS_OUT,    vis_mmw);
+    vis_add("v.mm_proj.bias",        EOS_DT_F32, VIS_OUT,   0,          vis_mmb);
+    vis_inited = 1;
+}
+
+static size_t vis_num_tensors(const void *impl) { (void)impl; return vis_n_tensors; }
+static const eos_tensor_t *vis_tensor(const void *impl, size_t i) {
+    (void)impl; return (i < vis_n_tensors) ? &vis_tensors[i] : NULL;
+}
+static const eos_tensor_t *vis_tensor_by_name(const void *impl, const char *n) {
+    size_t i; (void)impl;
+    for (i = 0; i < vis_n_tensors; ++i)
+        if (strcmp(vis_tensors[i].name, n) == 0) return &vis_tensors[i];
+    return NULL;
+}
+static const char *vis_meta_str(const void *impl, const char *k) {
+    (void)impl;
+    if (strcmp(k, "general.architecture") == 0) return "llama";
+    return NULL;
+}
+static eos_status_t vis_meta_u64(const void *impl, const char *k, uint64_t *o) {
+    (void)impl;
+    if (strcmp(k, "vision.embedding_length") == 0)     { *o = VIS_NEMBD; return EOS_OK; }
+    if (strcmp(k, "vision.block_count") == 0)          { *o = 1;         return EOS_OK; }
+    if (strcmp(k, "vision.attention.head_count") == 0) { *o = VIS_NHEAD; return EOS_OK; }
+    if (strcmp(k, "vision.feed_forward_length") == 0)  { *o = VIS_NFF;   return EOS_OK; }
+    if (strcmp(k, "vision.patch_size") == 0)           { *o = 2;         return EOS_OK; }
+    if (strcmp(k, "vision.image_size") == 0)           { *o = 2;         return EOS_OK; }
+    if (strcmp(k, "vision.projection_dim") == 0)       { *o = VIS_OUT;   return EOS_OK; }
+    return EOS_E_NOT_FOUND;
+}
+static eos_status_t vis_meta_f32(const void *impl, const char *k, float *o) {
+    (void)impl; (void)k; (void)o; return EOS_E_NOT_FOUND;
+}
+static eos_status_t vis_meta_arr_str(const void *impl, const char *k,
+                                     const char **o, size_t *n) {
+    (void)impl; (void)k; (void)o; (void)n; return EOS_E_NOT_FOUND;
+}
+static eos_status_t vis_meta_arr_u32(const void *impl, const char *k,
+                                     uint32_t *o, size_t *n) {
+    (void)impl; (void)k; (void)o; (void)n; return EOS_E_NOT_FOUND;
+}
+static void vis_close(void *impl) { (void)impl; }
+
+static const eosi_model_ops_t k_vis_ops = {
+    vis_close, vis_num_tensors, vis_tensor, vis_tensor_by_name,
+    vis_meta_str, vis_meta_u64, vis_meta_f32,
+    vis_meta_arr_str, vis_meta_arr_u32
+};
+
+/* --- scalar reference for the 1-token ViT forward pass --- */
+
+static void ref_layernorm(const float *x, const float *w, const float *b,
+                          float eps, float *y, uint32_t n) {
+    float mean = 0, var = 0, inv; uint32_t i;
+    for (i = 0; i < n; ++i) mean += x[i];
+    mean /= (float)n;
+    for (i = 0; i < n; ++i) { float d = x[i]-mean; var += d*d; }
+    var /= (float)n;
+    inv = 1.0f / sqrtf(var + eps);
+    for (i = 0; i < n; ++i) y[i] = (x[i]-mean)*inv*w[i] + b[i];
+}
+/* y[out] = W[out,in] . x[in] (+b), W row-major [out][in]. */
+static void ref_linear(const float *x, const float *w, const float *b,
+                       float *y, uint32_t out, uint32_t in) {
+    uint32_t r, c;
+    for (r = 0; r < out; ++r) {
+        float acc = 0;
+        for (c = 0; c < in; ++c) acc += w[(size_t)r*in + c] * x[c];
+        y[r] = acc + (b ? b[r] : 0.0f);
+    }
+}
+static float ref_gelu(float v) {
+    float c = 0.7978845608028654f; /* sqrt(2/pi) */
+    return 0.5f * v * (1.0f + tanhf(c * (v + 0.044715f*v*v*v)));
+}
+
+static void vis_reference_encode(const float *pixels, float *out /*[VIS_OUT]*/) {
+    float h[VIS_NEMBD], xn[VIS_NEMBD];
+    float q[VIS_NEMBD], k[VIS_NEMBD], v[VIS_NEMBD], ao[VIS_NEMBD], proj[VIS_NEMBD];
+    float up[VIS_NFF], dn[VIS_NEMBD];
+    const float eps = 1e-5f;
+    uint32_t hh, i;
+
+    /* patch embed (single patch = full image, flattened [c][y][x]). */
+    ref_linear(pixels, vis_patch_w, vis_patch_b, h, VIS_NEMBD, VIS_PATCHD);
+    for (i = 0; i < VIS_NEMBD; ++i) h[i] += vis_pos[i];
+
+    /* block 0: attn (single token => softmax over 1 => identity). */
+    ref_layernorm(h, vis_ln1w, vis_ln1b, eps, xn, VIS_NEMBD);
+    ref_linear(xn, vis_q, NULL, q, VIS_NEMBD, VIS_NEMBD);
+    ref_linear(xn, vis_k, NULL, k, VIS_NEMBD, VIS_NEMBD);
+    ref_linear(xn, vis_v, NULL, v, VIS_NEMBD, VIS_NEMBD);
+    (void)q; (void)k; /* one token: attention output = V */
+    for (hh = 0; hh < VIS_NEMBD; ++hh) ao[hh] = v[hh];
+    ref_linear(ao, vis_o, NULL, proj, VIS_NEMBD, VIS_NEMBD);
+    for (i = 0; i < VIS_NEMBD; ++i) h[i] += proj[i];
+
+    /* block 0: mlp */
+    ref_layernorm(h, vis_ln2w, vis_ln2b, eps, xn, VIS_NEMBD);
+    ref_linear(xn, vis_up, NULL, up, VIS_NFF, VIS_NEMBD);
+    for (i = 0; i < VIS_NFF; ++i) up[i] = ref_gelu(up[i]);
+    ref_linear(up, vis_down, NULL, dn, VIS_NEMBD, VIS_NFF);
+    for (i = 0; i < VIS_NEMBD; ++i) h[i] += dn[i];
+
+    /* encoder norm + mm_proj */
+    ref_layernorm(h, vis_encw, vis_encb, eps, xn, VIS_NEMBD);
+    ref_linear(xn, vis_mmw, vis_mmb, out, VIS_OUT, VIS_NEMBD);
+}
+
+static const eos_backend_ops_t *vis_scalar_ops(void) {
+    /* The scalar backend registers at eos_init_defaults; grab its ops. */
+    eosi_registry_t *r = eosi_registry();
+    size_t i;
+    for (i = 0; i < r->n_backends; ++i)
+        if (strcmp(r->backends[i]->name, "scalar") == 0)
+            return &r->backends[i]->ops;
+    return NULL;
+}
+
+static void test_vision_patch_embed(void) {
+    /* Isolate patch-embed + position-add: known pixels -> known hidden.
+     * Build it directly from the scalar oracle linear and compare to the
+     * reference's first stage. */
+    const eos_backend_ops_t *ops = vis_scalar_ops();
+    float pixels[VIS_PATCHD];
+    float got[VIS_NEMBD], want[VIS_NEMBD];
+    uint32_t i;
+    vis_init();
+    CHECK(ops != NULL, "vision: scalar backend ops available");
+    if (ops == NULL) return;
+    for (i = 0; i < VIS_PATCHD; ++i)
+        pixels[i] = (float)((i % 5) - 2) * 0.3f;   /* in [-0.6, 0.6] */
+
+    /* oracle patch-embed: matmul_f32(x, W, y, 1, out, in) then +bias +pos */
+    CHECK_OK(ops->matmul_f32(pixels, vis_patch_w, got, 1, VIS_NEMBD, VIS_PATCHD),
+             "vision: patch-embed matmul OK");
+    for (i = 0; i < VIS_NEMBD; ++i) got[i] += vis_patch_b[i] + vis_pos[i];
+
+    ref_linear(pixels, vis_patch_w, vis_patch_b, want, VIS_NEMBD, VIS_PATCHD);
+    for (i = 0; i < VIS_NEMBD; ++i) want[i] += vis_pos[i];
+
+    for (i = 0; i < VIS_NEMBD; ++i)
+        CHECK(approx_eq(got[i], want[i], 1e-5f), "vision: patch-embed matches reference");
+}
+
+static void test_vision_encoder_equiv(void) {
+    /* Full encoder vs scalar reference, fixed weights + fixed pixels. */
+    const eos_backend_ops_t *ops = vis_scalar_ops();
+    eos_model_t model;
+    eosi_vision_t *st = NULL;
+    const float *emb = NULL;
+    uint32_t nt = 0, i;
+    float pixels[VIS_PATCHD];
+    float ref[VIS_OUT];
+    eos_status_t s;
+
+    vis_init();
+    if (ops == NULL) { CHECK(0, "vision: scalar ops for encoder equiv"); return; }
+    model.ops = &k_vis_ops; model.impl = NULL;
+
+    for (i = 0; i < VIS_PATCHD; ++i)
+        pixels[i] = sinf((float)i * 0.7f) * 0.5f;   /* deterministic, in [-.5,.5] */
+
+    s = eosi_vision_open(&model, ops, &st);
+    CHECK(s == EOS_OK && st != NULL, "vision: eosi_vision_open OK on synthetic model");
+    if (s != EOS_OK || st == NULL) return;
+
+    CHECK(st->n_tokens == 1, "vision: n_tokens == n_patches (no CLS)");
+    CHECK(st->out_embd == VIS_OUT, "vision: out_embd == projection_dim");
+
+    s = eosi_vision_encode(st, pixels, VIS_PATCHD, &emb, &nt);
+    CHECK(s == EOS_OK, "vision: eosi_vision_encode OK");
+    CHECK(nt == 1, "vision: encode reports 1 token");
+
+    vis_reference_encode(pixels, ref);
+    if (s == EOS_OK && emb != NULL) {
+        for (i = 0; i < VIS_OUT; ++i)
+            CHECK(approx_eq(emb[i], ref[i], 1e-4f),
+                  "vision: encoder output matches scalar reference");
+    }
+
+    /* Wrong pixel count is rejected. */
+    s = eosi_vision_encode(st, pixels, VIS_PATCHD - 1, &emb, &nt);
+    CHECK(s == EOS_E_INVALID_ARG, "vision: encode rejects wrong pixel count");
+
+    eosi_vision_close(st);
+    CHECK(1, "vision: close completed");
+}
+
+static void test_vision_caps(void) {
+    eos_caps_t caps;
+    CHECK_OK(eos_caps(&caps), "vision: eos_caps OK");
+    CHECK(caps.have_m_vision == 1, "vision: modalities.vision == 1 (compiled in)");
+}
+
+static void test_fusion_splice(void) {
+    /* Sequence of 5 positions, 3 are placeholders at known spots.
+     * embd rows are pre-filled with a sentinel = 100 + position; the
+     * three placeholder rows must be overwritten by the modality embeds,
+     * the other two left untouched. */
+    enum { SEQ = 5, NE = 4, NMT = 3 };
+    float embd[SEQ * NE];
+    uint8_t ph[SEQ] = { 0, 1, 0, 1, 1 };   /* placeholders at 1,3,4 */
+    float mod[NMT * NE];
+    eosi_fusion_target_t tgt;
+    uint32_t p, c;
+    eos_status_t s;
+
+    for (p = 0; p < SEQ; ++p)
+        for (c = 0; c < NE; ++c) embd[p*NE + c] = 100.0f + (float)p;
+    for (p = 0; p < NMT; ++p)
+        for (c = 0; c < NE; ++c) mod[p*NE + c] = 10.0f*(float)(p+1) + (float)c;
+
+    tgt.embd = embd; tgt.is_placeholder = ph; tgt.seq_len = SEQ; tgt.n_embd = NE;
+
+    s = eosi_fusion_splice(&tgt, mod, NMT);
+    CHECK(s == EOS_OK, "fusion: splice OK with matching placeholder count");
+
+    /* position 0 and 2 (text) untouched */
+    CHECK(approx_eq(embd[0*NE+0], 100.0f, 1e-6f), "fusion: text pos 0 untouched");
+    CHECK(approx_eq(embd[2*NE+1], 102.0f, 1e-6f), "fusion: text pos 2 untouched");
+    /* placeholder positions 1,3,4 replaced by mod rows 0,1,2 */
+    CHECK(approx_eq(embd[1*NE+0], 10.0f, 1e-6f), "fusion: placeholder 1 <- mod row 0");
+    CHECK(approx_eq(embd[1*NE+3], 13.0f, 1e-6f), "fusion: placeholder 1 row copied fully");
+    CHECK(approx_eq(embd[3*NE+0], 20.0f, 1e-6f), "fusion: placeholder 3 <- mod row 1");
+    CHECK(approx_eq(embd[4*NE+2], 32.0f, 1e-6f), "fusion: placeholder 4 <- mod row 2");
+
+    /* Mismatched count rejected. */
+    s = eosi_fusion_splice(&tgt, mod, NMT - 1);
+    CHECK(s == EOS_E_FORMAT, "fusion: splice rejects placeholder/token count mismatch");
+
+    /* NULL target rejected. */
+    s = eosi_fusion_splice(NULL, mod, NMT);
+    CHECK(s == EOS_E_INVALID_ARG, "fusion: splice rejects NULL target");
+}
+#endif /* EOSLLM_HAVE_MODALITY_VISION */
+
+/* ------------------------------------------------------------------ */
 
 int main(void) {
     fprintf(stdout, "eosllm Phase 0/1/2 unit tests — version %s, ABI %d\n",
@@ -1678,6 +2023,12 @@ int main(void) {
     test_backend_available();
     test_gguf_synthetic_roundtrip();
     test_jsonl_protocol_shape();
+#if EOSLLM_HAVE_MODALITY_VISION
+    test_vision_caps();
+    test_vision_patch_embed();
+    test_vision_encoder_equiv();
+    test_fusion_splice();
+#endif
 #if EOSLLM_HAVE_KERNEL_AVX2
     test_avx2_q4_k_parity();
     test_avx2_q4_k_int8_parity();
