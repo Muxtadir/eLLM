@@ -29,6 +29,7 @@ static void usage(void) {
     fprintf(stderr,
         "Usage: eosllm-cli --model <path.gguf> --prompt \"<text>\" [--n N]\n"
         "                  [--max-tokens N] [--scheduler greedy] [--ctx N]\n"
+        "                  [--temp T] [--top-k K] [--top-p P] [--seed S]\n"
         "                  [--stream-jsonl]\n"
         "       eosllm-cli --smoke\n"
         "       eosllm-cli --smoke --stream-jsonl\n"
@@ -39,7 +40,11 @@ static void usage(void) {
         "       eosllm-cli --metadata <path.gguf>\n"
         "       eosllm-cli --version\n"
         "\n"
-        "Phase 1 generates greedy text from a Llama-class GGUF.\n"
+        "Generates text from a Llama-class GGUF. Sampling is greedy by\n"
+        "default (--temp 0). --temp T divides logits by T, --top-k K keeps\n"
+        "the K highest-probability tokens, --top-p P keeps the smallest set\n"
+        "whose cumulative probability reaches P (nucleus). --seed S makes a\n"
+        "sampled run reproducible. --temp 0 or --top-k 1 is exact greedy.\n"
         "--smoke runs the full session lifecycle against an in-memory\n"
         "synthetic GGUF (no model file required).\n"
         "--last-error triggers a known-failing call and prints both\n"
@@ -277,12 +282,35 @@ static int parse_count(const char *opt, const char *s, int *out) {
     return 0;
 }
 
+/* Parse a non-negative floating-point sampling option (--temp, --top-p).
+ * The whole argument must be a finite decimal >= 0; anything else is a
+ * usage error. Mirrors parse_count's strictness so bad input fails loud
+ * instead of silently defaulting. */
+static int parse_float(const char *opt, const char *s, float *out) {
+    char  *end = NULL;
+    double v;
+
+    errno = 0;
+    v = strtod(s, &end);
+    if (errno != 0 || end == s || *end != '\0' || v < 0.0 || !(v == v)) {
+        fprintf(stderr, "eosllm-cli: bad %s '%s', expected a number >= 0\n",
+                opt, s);
+        return -1;
+    }
+    *out = (float)v;
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *model_path = NULL;
     const char *prompt     = NULL;
     const char *sched      = "greedy";
     int         n_predict  = 64;
     int         max_ctx    = 2048;
+    float       temperature = 0.0f;  /* 0 ⇒ greedy (unchanged default) */
+    int         top_k      = 0;      /* 0 ⇒ disabled */
+    float       top_p      = 0.0f;   /* 0 ⇒ disabled */
+    unsigned long long seed = 0;     /* RNG seed for reproducible sampling */
     int         smoke      = 0;
     int         smoke_bad_magic = 0;
     int         smoke_empty_stream = 0;
@@ -311,6 +339,30 @@ int main(int argc, char **argv) {
             ++i;
         }
         else if (!strcmp(argv[i], "--scheduler") && i + 1 < argc) sched      = argv[++i];
+        else if ((!strcmp(argv[i], "--temp") || !strcmp(argv[i], "--temperature"))
+                 && i + 1 < argc) {
+            if (parse_float(argv[i], argv[i + 1], &temperature) != 0) return 2;
+            ++i;
+        }
+        else if (!strcmp(argv[i], "--top-k") && i + 1 < argc) {
+            if (parse_count(argv[i], argv[i + 1], &top_k) != 0) return 2;
+            ++i;
+        }
+        else if (!strcmp(argv[i], "--top-p") && i + 1 < argc) {
+            if (parse_float(argv[i], argv[i + 1], &top_p) != 0) return 2;
+            ++i;
+        }
+        else if (!strcmp(argv[i], "--seed") && i + 1 < argc) {
+            char *se = NULL;
+            errno = 0;
+            seed = strtoull(argv[i + 1], &se, 10);
+            if (errno != 0 || se == argv[i + 1] || *se != '\0') {
+                fprintf(stderr, "eosllm-cli: bad --seed '%s', expected a whole number >= 0\n",
+                        argv[i + 1]);
+                return 2;
+            }
+            ++i;
+        }
         else if (!strcmp(argv[i], "--stream-jsonl"))               stream_jsonl = 1;
         else if (!strcmp(argv[i], "--smoke"))                     smoke      = 1;
         else if (!strcmp(argv[i], "--smoke-bad-magic"))           smoke_bad_magic = 1;
@@ -546,6 +598,10 @@ int main(int argc, char **argv) {
     memset(&params, 0, sizeof(params));
     params.max_context = (uint32_t)max_ctx;
     params.scheduler   = sched;
+    params.temperature = temperature;
+    params.top_k       = (uint32_t)top_k;
+    params.top_p       = top_p;
+    params.rng_seed    = (uint64_t)seed;
 
     s = eos_session_open(m, &params, &ss);
     if (s != EOS_OK) {

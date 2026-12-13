@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Temperature / top-k / top-p (nucleus) sampling, extending the greedy decode path (Phase 2). The sampler applies temperature, then top-k truncation, then top-p truncation, then draws from the renormalized distribution with a seedable PRNG (xoshiro256**, in `src/util/rng.h`). Determinism is preserved: `temperature == 0` or `top_k == 1` emits the exact greedy argmax, bit-identical to Phase 1, so `make determinism` stays byte-stable. The parameters are read from the existing `eos_session_params_t` fields (`temperature`, `top_k`, `top_p`, `rng_seed`) — no ABI change. `eosllm-cli` gains `--temp`/`--temperature`, `--top-k`, `--top-p` and `--seed`; `eosllm-server` `POST /generate` accepts `temperature`, `top_k`, `top_p` and `seed` (a malformed value keeps the default, so old clients are unaffected). New unit tests in `tests/unit/test_runner.c` cover temp=0 equals greedy, top_k=1 equals greedy, a fixed seed reproducing a draw, top_p=1/temp=1 full multinomial, nucleus collapse, and RNG determinism (181 -> 192 checks).
+
 ### Fixed
 
 - `eosllm-cli` refuses a `--n`, `--max-tokens` or `--ctx` value that is not a whole number >= 0 and exits 2, as `docs/cli.md` documents for bad arguments. The values went through `atoi()`, so `--n abc` and `--n -1` produced no tokens and exited 0, `--n 1e3` produced one token, and `--ctx 1k` ran with a 1-token context and failed after the first token.

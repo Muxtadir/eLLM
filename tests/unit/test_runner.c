@@ -15,10 +15,12 @@
 /* Internal headers reachable via -Isrc. */
 #include "kernels/scalar/scalar.h"
 #include "util/f16.h"
+#include "util/rng.h"
 #include "util/sha256.h"
 #include "core/internal.h"
 #include "core/model_internal.h"
 #include "format/eosm/eosm_internal.h"
+#include "sched/sampler.h"
 #if EOSLLM_HAVE_KERNEL_AVX2
 #include "kernels/avx2/avx2_internal.h"
 #endif
@@ -38,6 +40,19 @@ static int g_total  = 0;
     } else {                                                            \
         fprintf(stdout, "ok    %s\n", msg);                             \
     }                                                                   \
+} while (0)
+
+/* Like CHECK but silent on success and not counted as its own check —
+ * for asserting a loop invariant across many iterations without
+ * flooding stdout or inflating the check count. A failure still prints
+ * and flips the suite to red (and is counted once). */
+#define CHECK_SILENT(cond) do {                                        \
+    if (!(cond)) {                                                     \
+        g_total++;                                                     \
+        g_failed++;                                                    \
+        fprintf(stderr, "FAIL  %s:%d  (silent) — %s\n",                \
+                __FILE__, __LINE__, #cond);                            \
+    }                                                                  \
 } while (0)
 
 #define CHECK_OK(call, msg) do {                                        \
@@ -1648,6 +1663,122 @@ static void test_jsonl_protocol_shape(void) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Sampler: temperature / top-k / top-p (Phase 2).                     */
+/*                                                                      */
+/* Scalar-oracle + deterministic, matching the suite's existing style: */
+/* every assertion is computed by hand or fixed by a known seed, so a  */
+/* regression in the sampling pipeline is caught without a model file. */
+/* ------------------------------------------------------------------ */
+static void test_sampler(void) {
+    /* A fixed, asymmetric logit vector. Argmax is index 3 (value 5.0),
+     * so any greedy-equivalent path must return 3. */
+    static const float logits[6] = { 1.0f, 3.0f, 0.5f, 5.0f, 2.0f, 4.0f };
+    enum { N = 6 };
+    float    probs[N];
+    uint32_t idx[N];
+    eosi_sampler_t sp;
+
+    /* --- argmax helper: lowest index on a tie. --- */
+    {
+        static const float tie[4] = { 2.0f, 2.0f, 1.0f, 2.0f };
+        CHECK(eosi_sampler_argmax(logits, N) == 3u,
+              "sampler: argmax picks the max logit");
+        CHECK(eosi_sampler_argmax(tie, 4) == 0u,
+              "sampler: argmax breaks ties toward the lowest index");
+    }
+
+    /* --- temperature == 0 is bit-identical to greedy argmax. --- */
+    sp.temperature = 0.0f; sp.top_k = 0; sp.top_p = 0.0f;
+    eosi_rng_seed(&sp.rng, 12345u);
+    CHECK(eosi_sampler_sample(&sp, logits, N, probs, idx) == 3u,
+          "sampler: temp=0 equals greedy argmax");
+
+    /* --- top_k == 1 is greedy regardless of temperature/seed. --- */
+    sp.temperature = 1.7f; sp.top_k = 1; sp.top_p = 0.9f;
+    eosi_rng_seed(&sp.rng, 999u);
+    CHECK(eosi_sampler_sample(&sp, logits, N, probs, idx) == 3u,
+          "sampler: top_k=1 equals greedy argmax");
+
+    /* --- a fixed seed + fixed logits is reproducible, and only draws
+     *     from the top-k set. With top_k=2 the only reachable ids are
+     *     the two largest logits: index 3 (5.0) and index 5 (4.0). --- */
+    {
+        uint32_t first, j;
+        int      saw_non_argmax = 0;
+        sp.temperature = 1.0f; sp.top_k = 2; sp.top_p = 0.0f;
+        eosi_rng_seed(&sp.rng, 0xC0FFEEu);
+        first = eosi_sampler_sample(&sp, logits, N, probs, idx);
+        /* Re-seed to the same value: must reproduce the same draw. */
+        eosi_rng_seed(&sp.rng, 0xC0FFEEu);
+        CHECK(eosi_sampler_sample(&sp, logits, N, probs, idx) == first,
+              "sampler: same seed + logits reproduces the same token");
+        /* Every draw stays inside the top-2 set {3,5}; across many draws
+         * we expect to see both, i.e. the sampler is not secretly greedy. */
+        for (j = 0; j < 200u; ++j) {
+            uint32_t t = eosi_sampler_sample(&sp, logits, N, probs, idx);
+            CHECK_SILENT(t == 3u || t == 5u);
+            if (t != 3u) saw_non_argmax = 1;
+        }
+        CHECK(saw_non_argmax,
+              "sampler: top_k=2 draws index 5, not only the argmax");
+    }
+
+    /* --- top_p=1.0 + temp=1.0 is full multinomial: every id reachable,
+     *     and the empirical frequency tracks the softmax probability of
+     *     the most-likely token (index 3). We check the dominant token
+     *     is drawn most often and a low-probability token is still
+     *     reachable at least once. --- */
+    {
+        uint32_t counts[N];
+        uint32_t j, argmax_id = 3u, dominant = 0u;
+        for (j = 0; j < N; ++j) counts[j] = 0u;
+        sp.temperature = 1.0f; sp.top_k = 0; sp.top_p = 1.0f;
+        eosi_rng_seed(&sp.rng, 42u);
+        for (j = 0; j < 4000u; ++j) {
+            uint32_t t = eosi_sampler_sample(&sp, logits, N, probs, idx);
+            CHECK_SILENT(t < (uint32_t)N);
+            counts[t]++;
+        }
+        for (j = 0; j < N; ++j) if (counts[j] > counts[dominant]) dominant = j;
+        CHECK(dominant == argmax_id,
+              "sampler: top_p=1,temp=1 draws the max-logit token most often");
+        /* The least-likely token (index 2, logit 0.5) has softmax prob
+         * ~0.008, so across 4000 draws it is overwhelmingly likely to
+         * appear at least once — proving the tail stays reachable. */
+        CHECK(counts[2] >= 1u,
+              "sampler: top_p=1,temp=1 keeps the full distribution reachable");
+    }
+
+    /* --- top_p nucleus truncation: with a very small p only the single
+     *     most-likely token survives, so the draw is deterministic. --- */
+    {
+        uint32_t j;
+        sp.temperature = 1.0f; sp.top_k = 0; sp.top_p = 0.01f;
+        eosi_rng_seed(&sp.rng, 7u);
+        for (j = 0; j < 50u; ++j) {
+            CHECK_SILENT(eosi_sampler_sample(&sp, logits, N, probs, idx) == 3u);
+        }
+        CHECK(1, "sampler: tiny top_p collapses to the single top token");
+    }
+
+    /* --- RNG determinism: the same seed yields the same 64-bit stream. */
+    {
+        eosi_rng_t a, b;
+        int same = 1, k;
+        eosi_rng_seed(&a, 0xDEADBEEFu);
+        eosi_rng_seed(&b, 0xDEADBEEFu);
+        for (k = 0; k < 16; ++k) {
+            if (eosi_rng_next_u64(&a) != eosi_rng_next_u64(&b)) same = 0;
+        }
+        CHECK(same, "rng: same seed produces the same stream");
+        /* And a different seed diverges. */
+        eosi_rng_seed(&b, 0xDEADBEEEu);
+        CHECK(eosi_rng_next_u64(&a) != eosi_rng_next_u64(&b),
+              "rng: different seeds diverge");
+    }
+}
+
+/* ------------------------------------------------------------------ */
 
 int main(void) {
     fprintf(stdout, "eosllm Phase 0/1/2 unit tests — version %s, ABI %d\n",
@@ -1678,6 +1809,7 @@ int main(void) {
     test_backend_available();
     test_gguf_synthetic_roundtrip();
     test_jsonl_protocol_shape();
+    test_sampler();
 #if EOSLLM_HAVE_KERNEL_AVX2
     test_avx2_q4_k_parity();
     test_avx2_q4_k_int8_parity();

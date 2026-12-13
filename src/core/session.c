@@ -174,12 +174,19 @@ eos_status_t eos_session_open(eos_model_t                *model,
             eos_session_close(s); return rc;
         }
         if (s->text != NULL && strcmp(s->sched_vt->name, "greedy") == 0) {
-            float *logits = (float *)eosi_alloc(s->text->n_vocab * sizeof(float), 16);
-            if (logits == NULL) {
-                EOSI_LOG_ERROR("session_open: alloc failed for greedy logits buffer");
+            size_t    nv     = s->text->n_vocab;
+            float    *logits = (float *)eosi_alloc(nv * sizeof(float), 16);
+            float    *probs  = (float *)eosi_alloc(nv * sizeof(float), 16);
+            uint32_t *idx    = (uint32_t *)eosi_alloc(nv * sizeof(uint32_t), 16);
+            if (logits == NULL || probs == NULL || idx == NULL) {
+                EOSI_LOG_ERROR("session_open: alloc failed for greedy sampler buffers");
+                eosi_free(logits); eosi_free(probs); eosi_free(idx);
                 eos_session_close(s); return EOS_E_OUT_OF_MEMORY;
             }
-            eosi_greedy_attach(s->sched_state, s->text, logits);
+            eosi_greedy_attach(s->sched_state, s->text, logits, probs, idx);
+            eosi_greedy_set_sampler(s->sched_state,
+                                    s->params.temperature, s->params.top_k,
+                                    s->params.top_p, s->params.rng_seed);
         }
     }
 

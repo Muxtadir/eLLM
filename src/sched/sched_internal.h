@@ -18,8 +18,14 @@ eos_status_t eosi_speculative_init(void);
 
 /* Greedy scheduler attach helpers (used by session.c). The "text"
  * pointer is an opaque eosi_text_t* (the scheduler treats it as a
- * void* and forwards it back to the modality on each step). */
-void eosi_greedy_attach(void *state, void *text, float *logits);
+ * void* and forwards it back to the modality on each step). `probs`
+ * and `idx` are n_vocab-sized sampler scratch buffers. */
+void eosi_greedy_attach(void *state, void *text, float *logits,
+                        float *probs, uint32_t *idx);
+/* Configure the greedy scheduler's sampler from session params.
+ * temperature == 0 or top_k == 1 keeps the bit-identical greedy path. */
+void eosi_greedy_set_sampler(void *state, float temperature, uint32_t top_k,
+                             float top_p, uint64_t seed);
 void eosi_greedy_seed  (void *state, uint32_t token);
 
 #endif

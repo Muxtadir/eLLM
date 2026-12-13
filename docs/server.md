@@ -41,6 +41,10 @@ Token-streaming generation. Request body is a JSON object:
 {
   "prompt": "Hello, ",
   "max_tokens": 64,
+  "temperature": 0.8,
+  "top_k": 40,
+  "top_p": 0.95,
+  "seed": 1234,
   "model": "/path/to/model.gguf"   // optional; see below
 }
 ```
@@ -49,7 +53,15 @@ Token-streaming generation. Request body is a JSON object:
 |---|---|---|---|
 | `prompt` | yes | — | UTF-8 string. Tokenized via the model's tokenizer. |
 | `max_tokens` | no | 64 | Upper bound on emitted tokens. Capped at 8192. |
+| `temperature` | no | 0 | Softmax temperature. `0` is greedy (argmax); higher is more random. |
+| `top_k` | no | 0 (off) | Keep only the `K` highest-probability tokens. `1` is greedy. |
+| `top_p` | no | 0 (off) | Nucleus: keep the smallest set reaching cumulative probability `P` (`0 < P < 1`). |
+| `seed` | no | 0 | RNG seed; the same seed and inputs reproduce the same sampled stream. |
 | `model` | no | — | Path on the daemon's filesystem to the model file. When omitted the daemon runs the smoke flow (NULL model — useful for protocol smoke tests without a real `.gguf` at hand). |
+
+A malformed sampling value is ignored and the default is used, so an old
+client that omits these keys gets the unchanged greedy behavior. `temperature: 0`
+or `top_k: 1` emits the exact greedy argmax.
 
 Response is `text/event-stream` (SSE). Each token is delivered as:
 

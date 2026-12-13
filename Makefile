@@ -236,6 +236,7 @@ SRC := \
   src/tokenizer/spm.c \
   src/tokenizer/register_all.c \
   src/sched/greedy.c \
+  src/sched/sampler.c \
   src/sched/deadline.c \
   src/sched/batched.c \
   src/sched/paged_kv.c \

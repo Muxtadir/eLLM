@@ -248,6 +248,41 @@ static int json_parse_int(const char *cursor) {
     return (int)v;
 }
 
+/* Parse a non-negative JSON number at *cursor (a sampling knob:
+ * temperature, top_p). Writes *out and returns 0 on success; returns
+ * -1 and leaves *out untouched when the value is missing, malformed,
+ * negative or NaN, so the caller keeps its default. */
+static int json_parse_float(const char *cursor, double *out) {
+    char   *end = NULL;
+    double  v;
+
+    if (cursor == NULL) return -1;
+    errno = 0;
+    v = strtod(cursor, &end);
+    if (errno != 0 || end == cursor || v < 0.0 || !(v == v)) return -1;
+    while (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r') end++;
+    if (*end != ',' && *end != '}' && *end != '\0') return -1;
+    *out = v;
+    return 0;
+}
+
+/* Parse a non-negative 64-bit JSON integer (the RNG seed). Returns 0
+ * and sets *out on success, -1 otherwise. */
+static int json_parse_u64(const char *cursor, uint64_t *out) {
+    char              *end = NULL;
+    unsigned long long v;
+
+    if (cursor == NULL) return -1;
+    if (*cursor < '0' || *cursor > '9') return -1;
+    errno = 0;
+    v = strtoull(cursor, &end, 10);
+    if (errno != 0) return -1;
+    while (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r') end++;
+    if (*end != ',' && *end != '}' && *end != '\0') return -1;
+    *out = (uint64_t)v;
+    return 0;
+}
+
 /* ------------------------------------------------------------------ */
 /* Caps JSON renderer — mirrors `eosllm-cli --caps` output             */
 /* ------------------------------------------------------------------ */
@@ -392,6 +427,10 @@ static void handle_generate(SOCKET s, const char *body, size_t blen) {
     char prompt[8192];
     char model_path[2048];
     int  max_tokens = 64;
+    double   temperature = 0.0;  /* 0 ⇒ greedy (unchanged default) */
+    int      top_k       = 0;    /* 0 ⇒ disabled */
+    double   top_p       = 0.0;  /* 0 ⇒ disabled */
+    uint64_t seed        = 0;    /* RNG seed for reproducible sampling */
     eos_status_t st;
     eos_model_t   *m  = NULL;
     eos_session_t *ss = NULL;
@@ -411,6 +450,17 @@ static void handle_generate(SOCKET s, const char *body, size_t blen) {
         max_tokens = json_parse_int(cursor);
         if (max_tokens <= 0 || max_tokens > 8192) max_tokens = 64;
     }
+
+    /* Parse sampling knobs (all optional; a malformed value keeps the
+     * default rather than failing the request). */
+    cursor = json_find_key(body, blen, "temperature");
+    if (cursor != NULL) (void)json_parse_float(cursor, &temperature);
+    cursor = json_find_key(body, blen, "top_k");
+    if (cursor != NULL) { int k = json_parse_int(cursor); if (k >= 0) top_k = k; }
+    cursor = json_find_key(body, blen, "top_p");
+    if (cursor != NULL) (void)json_parse_float(cursor, &top_p);
+    cursor = json_find_key(body, blen, "seed");
+    if (cursor != NULL) (void)json_parse_u64(cursor, &seed);
 
     /* Parse model path (optional). When absent, run the smoke flow:
      * a NULL-model session that exercises feed/step EOS_E_UNSUPPORTED
@@ -440,6 +490,10 @@ static void handle_generate(SOCKET s, const char *body, size_t blen) {
 
     memset(&params, 0, sizeof(params));
     params.max_context = (uint32_t)(max_tokens + 256);
+    params.temperature = (float)temperature;
+    params.top_k       = (uint32_t)top_k;
+    params.top_p       = (float)top_p;
+    params.rng_seed    = seed;
     st = eos_session_open(m, &params, &ss);
     if (st != EOS_OK || ss == NULL) {
         char msg[512];

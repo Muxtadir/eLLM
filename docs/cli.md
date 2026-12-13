@@ -17,6 +17,7 @@ eosllm-cli --model /path/to/model.gguf --prompt "Hello, " --max-tokens 64
 eosllm-cli --model <path.gguf> --prompt "<text>" \
            [--max-tokens N] [--n N]              \
            [--ctx N] [--scheduler greedy]        \
+           [--temp T] [--top-k K] [--top-p P] [--seed S] \
            [--stream-jsonl]
 ```
 
@@ -27,7 +28,17 @@ eosllm-cli --model <path.gguf> --prompt "<text>" \
 | `--max-tokens` / `--n` | `64` | Upper bound on emitted tokens. Both names accepted. |
 | `--ctx` | `2048` | `eos_session_params_t::max_context`. |
 | `--scheduler` | `greedy` | Currently only `greedy` is wired up. |
+| `--temp` / `--temperature` | `0` | Softmax temperature. `0` is greedy (argmax). Higher is more random. |
+| `--top-k` | `0` (off) | Keep only the `K` highest-probability tokens before sampling. `1` is greedy. |
+| `--top-p` | `0` (off) | Nucleus: keep the smallest set whose cumulative probability reaches `P` (`0 < P < 1`). |
+| `--seed` | `0` | RNG seed. The same seed, prompt and model reproduce the same sampled output. |
 | `--stream-jsonl` | off | Emit one JSON-Lines record per token to stdout (see schema below). |
+
+**Determinism.** `--temp 0` (the default) and `--top-k 1` both bypass the
+sampler entirely and emit the exact greedy argmax, bit-identical to the
+Phase 1 behavior. The pipeline otherwise applies temperature, then top-k,
+then top-p, then draws from the renormalized distribution with a seedable
+PRNG (xoshiro256**).
 
 ### Smoke / diagnostics (no model required)
 
