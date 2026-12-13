@@ -309,28 +309,115 @@ static void test_q8_0_dequant_quant_roundtrip(void) {
 }
 
 static void test_q1_58_roundtrip(void) {
-    /* Synthesize 160 values that should quantize to easy ternary patterns. */
+    /* BitNet 1.58 absmean quant: scale = mean(|w|), threshold = 0.5*scale,
+     * q = sign(w) if |w| > threshold else 0. Reconstruction is in
+     * {-scale, 0, +scale}, so a value already in {-s,0,+s} must come
+     * back to itself (within f16 scale-rounding) when |s| clears the
+     * threshold. Here src is in {-0.5, 0, +0.5}: mean(|w|) = 1/3, so
+     * threshold = 1/6, and the non-zero inputs (0.5 > 1/6) survive. */
     float src[160], out[160];
     uint8_t blk[36];
     int i;
+    int n_nonzero = 0, n_recovered = 0;
     const eos_quant_vt_t *vt = eos_quant_find("q1_58");
     CHECK(vt != NULL, "q1_58 quant scheme registered");
     if (vt == NULL) return;
     for (i = 0; i < 160; ++i) {
-        /* Pick values in {-1, 0, +1} times scale 0.5; abs-mean ⇒ 0.333 */
-        int t = (i % 3) - 1;
+        int t = (i % 3) - 1;        /* ..., -1, 0, +1, ... */
         src[i] = (float)t * 0.5f;
     }
     CHECK_OK(vt->quantize  (src, blk, 160), "q1_58 quantize OK");
     CHECK_OK(vt->dequantize(blk, out, 160), "q1_58 dequantize OK");
-    /* The reconstructed values should be in {-scale, 0, +scale}. */
-    for (i = 0; i < 160; ++i) {
-        float a = out[i] < 0 ? -out[i] : out[i];
-        if (!(a < 1e-3f || a > 0.1f)) {
-            fprintf(stderr, "q1_58[%d] suspicious: src=%g out=%g\n", i, src[i], out[i]);
+
+    /* Every reconstructed value is 0 or shares the sign of its input,
+     * and |out| is either ~0 or ~scale (ternary). scale ≈ 1/3.
+     * Aggregate into flags so the log stays one line per property. */
+    {
+        int all_ternary = 1, zero_stays_zero = 1;
+        for (i = 0; i < 160; ++i) {
+            float a = out[i] < 0.0f ? -out[i] : out[i];
+            int zero_ish = (a < 1e-2f);
+            int scale_ish = approx_eq(a, 1.0f / 3.0f, 0.05f);
+            if (!(zero_ish || scale_ish)) all_ternary = 0;
+            if (src[i] == 0.0f) {
+                if (!zero_ish) zero_stays_zero = 0;
+            } else {
+                n_nonzero++;
+                if (!zero_ish && ((src[i] < 0.0f) == (out[i] < 0.0f))) n_recovered++;
+            }
         }
+        CHECK(all_ternary, "q1_58 roundtrip: every output is 0 or ±scale (ternary)");
+        CHECK(zero_stays_zero, "q1_58 roundtrip: zero inputs stay zero");
+        CHECK(n_recovered == n_nonzero, "q1_58 roundtrip: all non-zeros keep their sign");
     }
-    CHECK(1, "q1_58 roundtrip produced ternary outputs");
+}
+
+static void test_q1_58_known_vector(void) {
+    /* Fixed input -> known packed bytes -> known dequantized output.
+     * All 160 inputs = 1.0  =>  mean(|w|) = 1.0 => scale = 1.0,
+     * threshold = 0.5, every weight > threshold => trit = +1 (digit 2).
+     * encode_byte of five +1's: base-3 all-2 = 2*(1+3+9+27+81) = 242.
+     * So qs[0..31] == 242, n_zeros == 0, scale == f16(1.0),
+     * and every dequantized value == +1 * 1.0 == 1.0. */
+    float src[160], out[160];
+    uint8_t blk[36];
+    uint16_t n_zeros;
+    eosi_f16_t scale_h;
+    int i;
+    const eos_quant_vt_t *vt = eos_quant_find("q1_58");
+    CHECK(vt != NULL, "q1_58 vt available for known-vector test");
+    if (vt == NULL) return;
+
+    for (i = 0; i < 160; ++i) src[i] = 1.0f;
+    memset(blk, 0xAB, sizeof(blk));     /* poison to catch short writes */
+    CHECK_OK(vt->quantize(src, blk, 160), "q1_58 known-vector quantize OK");
+
+    memcpy(&scale_h, blk, 2);
+    memcpy(&n_zeros, blk + 2, 2);
+    CHECK(approx_eq(eosi_f16_to_f32(scale_h), 1.0f, 1e-3f),
+          "q1_58 known-vector: block scale == 1.0");
+    CHECK(n_zeros == 0, "q1_58 known-vector: n_zeros == 0 (no sub-threshold weights)");
+    /* Each qs byte packs five +1 trits: base-3 all-2 = 242. Check all 32
+     * with one assertion so the log stays short. */
+    {
+        int all_242 = 1;
+        for (i = 0; i < 32; ++i) if (blk[4 + i] != 242) all_242 = 0;
+        CHECK(all_242, "q1_58 known-vector: all 32 qs bytes == 242 (five +1 trits)");
+    }
+
+    CHECK_OK(vt->dequantize(blk, out, 160), "q1_58 known-vector dequantize OK");
+    {
+        int all_one = 1;
+        for (i = 0; i < 160; ++i) if (!approx_eq(out[i], 1.0f, 1e-3f)) all_one = 0;
+        CHECK(all_one, "q1_58 known-vector: every dequantized value == 1.0");
+    }
+}
+
+static void test_matmul_q1_58_oracle(void) {
+    /* Build one q1_58 block (160 elements) directly, then compare the
+     * ternary matmul against matmul_f32 over the exact dequantized
+     * weights. All weights = +1*scale via qs byte 242; scale = 0.5. */
+    enum { K = 160 };
+    uint8_t    block[36];
+    float      a[K], b_f[K], cq[1], cf[1];
+    eosi_f16_t scale_h = eosi_f32_to_f16(0.5f);
+    float      scale   = eosi_f16_to_f32(scale_h);
+    uint16_t   n_zeros = 0;
+    int i;
+
+    memset(block, 0, sizeof(block));
+    memcpy(block, &scale_h, 2);
+    memcpy(block + 2, &n_zeros, 2);
+    for (i = 0; i < 32; ++i) block[4 + i] = 242;   /* five +1 trits each */
+
+    for (i = 0; i < K; ++i) {
+        a[i]   = 0.1f * (float)i - 8.0f;           /* varied, deterministic */
+        b_f[i] = 1.0f * scale;                     /* every weight = +scale */
+    }
+
+    CHECK_OK(eosi_scalar_matmul_q1_58(a, block, cq, 1, 1, K), "matmul_q1_58 OK");
+    CHECK_OK(eosi_scalar_matmul_f32  (a, b_f,   cf, 1, 1, K), "matmul_f32 ref OK");
+    CHECK(approx_eq(cq[0], cf[0], 1e-3f), "q1_58 matmul == f32 reference");
 }
 
 static void test_rmsnorm_softmax(void) {
@@ -732,6 +819,63 @@ static void test_matmul_q8_0_random_stress(void) {
     }
     CHECK(passed_cases == total_cases,
           "q8_0 random stress: every output bit-equal to dequant+matmul_f32");
+}
+
+static void test_matmul_q1_58_random_stress(void) {
+    /* Parity: matmul_q1_58 vs dequant(q1_58) + matmul_f32, over random
+     * A and W. The registered dequantize produces the exact f32 weights
+     * the kernel decodes internally, so the two must agree to sub-ULP.
+     * K is a multiple of 160 (the q1_58 block size). */
+    const eos_quant_vt_t *vt = eos_quant_find("q1_58");
+    enum { M_MAX = 4, N_MAX = 1, K_MAX = 320 };
+    enum { N_TRIALS = 16 };
+    static const uint32_t k_grid[] = { 160, 320 };
+    static const uint32_t m_grid[] = { 1, 2, 4 };
+    int trial;
+    int total_cases = 0, passed_cases = 0;
+
+    CHECK(vt != NULL, "q1_58 vt available for parity stress");
+    if (vt == NULL) return;
+
+    g_xs_state = 0x1b17e7u;          /* reset PRNG for determinism */
+
+    for (trial = 0; trial < N_TRIALS; ++trial) {
+        uint32_t k = k_grid[trial % (sizeof(k_grid)/sizeof(k_grid[0]))];
+        uint32_t m = m_grid[trial % (sizeof(m_grid)/sizeof(m_grid[0]))];
+        uint32_t n = 1;
+        float    a[M_MAX * K_MAX];
+        float    src[N_MAX * K_MAX];                 /* f32 weights to quantize */
+        uint8_t  b_q[N_MAX * (K_MAX / 160) * 36];    /* packed q1_58 */
+        float    b_f[N_MAX * K_MAX];                 /* dequantized reference */
+        float    c_q[M_MAX * N_MAX];
+        float    c_f[M_MAX * N_MAX];
+        uint32_t i, j;
+        eos_status_t s;
+
+        for (i = 0; i < m * k; ++i) a[i]   = xs_rand_unit();
+        for (i = 0; i < n * k; ++i) src[i] = xs_rand_unit();
+
+        s = vt->quantize(src, b_q, n * k);
+        if (s != EOS_OK) { CHECK(0, "q1_58 quantize failed mid-stress"); return; }
+        s = vt->dequantize(b_q, b_f, n * k);
+        if (s != EOS_OK) { CHECK(0, "q1_58 dequantize failed mid-stress"); return; }
+
+        s = eosi_scalar_matmul_q1_58(a, b_q, c_q, m, n, k);
+        if (s != EOS_OK) { CHECK(0, "matmul_q1_58 returned error"); return; }
+        s = eosi_scalar_matmul_f32(a, b_f, c_f, m, n, k);
+        if (s != EOS_OK) { CHECK(0, "matmul_f32 returned error"); return; }
+
+        for (i = 0; i < m; ++i) {
+            for (j = 0; j < n; ++j) {
+                total_cases++;
+                if (approx_eq(c_q[i * n + j], c_f[i * n + j], 1e-5f)) {
+                    passed_cases++;
+                }
+            }
+        }
+    }
+    CHECK(passed_cases == total_cases,
+          "q1_58 random stress: every output bit-equal to dequant+matmul_f32");
 }
 
 /*
@@ -1664,12 +1808,15 @@ int main(void) {
     test_matmul_q4_k_oracle();
     test_q8_0_dequant_quant_roundtrip();
     test_q1_58_roundtrip();
+    test_q1_58_known_vector();
+    test_matmul_q1_58_oracle();
     test_rmsnorm_softmax();
     test_silu_gelu_rope();
     test_model_open_no_file();
     test_bpe_synthetic();
     test_registry_frozen();
     test_matmul_q8_0_random_stress();
+    test_matmul_q1_58_random_stress();
     test_matmul_q4_k_all_subblocks();
     test_sha256_known_answers();
     test_eosm_roundtrip();

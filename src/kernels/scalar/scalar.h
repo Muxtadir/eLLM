@@ -47,6 +47,17 @@ eos_status_t eosi_scalar_matmul_q4_k(const float *a, const void *b_q4,
                                      float *c,
                                      uint32_t m, uint32_t n, uint32_t k);
 
+/*
+ * Q1_58 matmul against the BitNet-style ternary block layout:
+ *   one block = 160 elements packed as
+ *     eosi_f16_t scale; uint16_t n_zeros; uint8_t qs[32]  — 36 bytes,
+ *   5 ternary digits per qs byte (see src/quant/q1_58.c).
+ *   K must be a multiple of 160. Each weight is {-1,0,+1} * scale.
+ */
+eos_status_t eosi_scalar_matmul_q1_58(const float *a, const void *b_q,
+                                      float *c,
+                                      uint32_t m, uint32_t n, uint32_t k);
+
 /* y = x * rsqrt(mean(x^2) + eps) * w, applied row-by-row. */
 eos_status_t eosi_scalar_rmsnorm(const float *x, const float *w, float eps,
                                  float *y, uint32_t rows, uint32_t cols);
@@ -79,6 +90,9 @@ eos_status_t eosi_scalar_backend_register(void);
 
 #define EOSI_Q4_K_BLOCK_ELEMS 256
 #define EOSI_Q4_K_BLOCK_BYTES 144
+
+#define EOSI_Q1_58_BLOCK_ELEMS 160
+#define EOSI_Q1_58_BLOCK_BYTES 36
 
 #ifdef __cplusplus
 } /* extern "C" */

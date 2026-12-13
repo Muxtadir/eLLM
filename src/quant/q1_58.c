@@ -4,10 +4,10 @@
  * Each weight is one of {-1, 0, +1}. Five ternary digits pack into
  * one byte (3^5 = 243 < 256), giving log2(3) ≈ 1.585 bits/weight.
  *
- * Block layout (38 bytes per 160 elements):
- *   eosi_f16_t  scale;      // shared block scale
- *   uint16_t    n_zeros;    // optional sparsity hint (count of zeros in qs)
- *   uint8_t     qs[32];     // 32 bytes × 5 trits/byte = 160 trits total
+ * Block layout (36 bytes per 160 elements):
+ *   eosi_f16_t  scale;      // offset 0: shared block scale
+ *   uint16_t    n_zeros;    // offset 2: optional sparsity hint (count of zeros in qs)
+ *   uint8_t     qs[32];     // offset 4: 32 bytes × 5 trits/byte = 160 trits total
  *
  * Compiled in only when EOSLLM_HAVE_QUANT_Q1_58=1.
  */

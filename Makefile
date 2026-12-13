@@ -196,6 +196,7 @@ SRC := \
   src/kernels/scalar/matmul_f32.c \
   src/kernels/scalar/matmul_q8.c \
   src/kernels/scalar/matmul_q4_k.c \
+  src/kernels/scalar/matmul_q1_58.c \
   src/kernels/scalar/rmsnorm.c \
   src/kernels/scalar/softmax.c \
   src/kernels/scalar/rope.c \

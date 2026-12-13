@@ -26,8 +26,10 @@ static eos_status_t scalar_matmul_q(const float *a, const void *b_q,
             return eosi_scalar_matmul_q8_0(a, b_q, c, m, n, k);
         case EOS_DT_Q4_K:
             return eosi_scalar_matmul_q4_k(a, b_q, c, m, n, k);
+        case EOS_DT_Q1_58:
+            return eosi_scalar_matmul_q1_58(a, b_q, c, m, n, k);
         default:
-            /* Phase 2 wires up Q2_K / Q1_58 etc. */
+            /* Phase 2 wires up Q2_K etc. */
             return EOS_E_UNSUPPORTED;
     }
 }

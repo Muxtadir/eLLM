@@ -30,7 +30,7 @@ x86; `make bench-diff` re-evaluates this on every PR.
 
 | Scheme | dtype enum     | Block elems | Bytes/block | Status                              |
 |--------|----------------|-------------|-------------|-------------------------------------|
-| q1_58  | `EOS_DT_Q1_58` | 160         | 36          | Full: BitNet-style ternary {-1,0,+1}, 5 trits/byte (3⁵=243<256), absmean quant. |
+| q1_58  | `EOS_DT_Q1_58` | 160         | 36          | Full: dequant + quant + scalar matmul. BitNet-style ternary {-1,0,+1}, 5 trits/byte (3⁵=243<256), absmean quant (`scale = mean(\|w\|)`, `threshold = 0.5·scale`). Block = `f16` scale + `u16` n_zeros + 32 packed trit bytes. SIMD matmul is a Phase-2 follow-up; the scalar kernel is the oracle. |
 
 ## Scaffolded (Phase 2 follow-ups)
 
