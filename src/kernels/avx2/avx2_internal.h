@@ -33,6 +33,12 @@ eos_status_t eosi_avx2_matmul_q4_k_int8(const float *a, const void *b_q4,
                                         float *c,
                                         uint32_t m, uint32_t n, uint32_t k);
 
+/* AVX2 fused decode + dot for q1_58 ternary blocks. Same contract as
+ * eosi_scalar_matmul_q1_58; see src/kernels/avx2/matmul_q1_58.c. */
+eos_status_t eosi_avx2_matmul_q1_58(const float *a, const void *b_q,
+                                    float *c,
+                                    uint32_t m, uint32_t n, uint32_t k);
+
 /* Dtype-dispatching matmul_q for the AVX2 backend's vtable slot.
  * Q4_K → AVX2 int8 fused path; Q8_0 → scalar (no AVX2 impl yet);
  * other → unsupported. */

@@ -533,10 +533,14 @@ static void test_matmul_q1_58_dispatch(void) {
         sprintf(msg, "%s matmul_q dispatch accepts EOS_DT_Q1_58", names[bi]);
         CHECK(s_disp == EOS_OK, msg);
 
-        sprintf(msg, "%s matmul_q q1_58 matches the direct kernel (both rows)",
+        sprintf(msg, "%s matmul_q q1_58 matches the scalar oracle (both rows)",
                 names[bi]);
-        CHECK(approx_eq(c_disp[0], c_direct[0], 1e-6f)
-              && approx_eq(c_disp[1], c_direct[1], 1e-6f), msg);
+        /* The scalar backend matches the oracle exactly; the SIMD
+         * backends (neon/avx2) now route q1_58 to their own kernels,
+         * so compare at the 1e-4 SIMD-vs-scalar parity tolerance used
+         * by the q1_58 parity tests rather than bit-exact 1e-6. */
+        CHECK(approx_eq(c_disp[0], c_direct[0], 1e-4f)
+              && approx_eq(c_disp[1], c_direct[1], 1e-4f), msg);
 
         sprintf(msg, "%s matmul_q q1_58 rejects invalid K like the direct call",
                 names[bi]);
@@ -1443,6 +1447,63 @@ static void test_avx2_q4_k_int8_parity(void) {
               "avx2 matmul_q4_k_int8 produces 0.0f on all-zero activation (4 cols)");
     }
 }
+
+/* ------------------------------------------------------------------ */
+/* AVX2 matmul_q1_58 vs scalar oracle parity                          */
+/* ------------------------------------------------------------------ */
+static void test_avx2_q1_58_parity(void) {
+    /* Parity: eosi_avx2_matmul_q1_58 vs the scalar oracle over random
+     * A and real quantized ternary W, across a small (m,n,k) grid.
+     * K is a multiple of 160 (the q1_58 block size). Same 1e-4 style
+     * tolerance as the q4_k SIMD parity tests. */
+    const eos_quant_vt_t *vt = eos_quant_find("q1_58");
+    enum { M_MAX = 4, N_MAX = 2, K_MAX = 320 };
+    enum { N_TRIALS = 12 };
+    static const uint32_t k_grid[] = { 160, 320 };
+    static const uint32_t m_grid[] = { 1, 2, 4 };
+    static const uint32_t n_grid[] = { 1, 2 };
+    int trial;
+    int total_cases = 0, passed_cases = 0;
+
+    CHECK(vt != NULL, "q1_58 vt available for avx2 parity");
+    if (vt == NULL) return;
+
+    g_xs_state = 0x515800a2u;         /* deterministic seed */
+
+    for (trial = 0; trial < N_TRIALS; ++trial) {
+        uint32_t k = k_grid[trial % (sizeof(k_grid)/sizeof(k_grid[0]))];
+        uint32_t m = m_grid[trial % (sizeof(m_grid)/sizeof(m_grid[0]))];
+        uint32_t n = n_grid[trial % (sizeof(n_grid)/sizeof(n_grid[0]))];
+        float    a[M_MAX * K_MAX];
+        float    src[N_MAX * K_MAX];
+        uint8_t  b_q[N_MAX * (K_MAX / 160) * 36];
+        float    c_s[M_MAX * N_MAX];
+        float    c_v[M_MAX * N_MAX];
+        uint32_t i, j;
+        eos_status_t s;
+
+        for (i = 0; i < m * k; ++i) a[i]   = xs_rand_unit();
+        for (i = 0; i < n * k; ++i) src[i] = xs_rand_unit();
+
+        s = vt->quantize(src, b_q, n * k);
+        if (s != EOS_OK) { CHECK(0, "q1_58 quantize failed (avx2 parity)"); return; }
+
+        s = eosi_scalar_matmul_q1_58(a, b_q, c_s, m, n, k);
+        if (s != EOS_OK) { CHECK(0, "scalar matmul_q1_58 error (avx2 parity)"); return; }
+        s = eosi_avx2_matmul_q1_58(a, b_q, c_v, m, n, k);
+        if (s != EOS_OK) { CHECK(0, "avx2 matmul_q1_58 error"); return; }
+
+        for (i = 0; i < m; ++i) {
+            for (j = 0; j < n; ++j) {
+                total_cases++;
+                if (approx_eq(c_v[i * n + j], c_s[i * n + j], 1e-4f))
+                    passed_cases++;
+            }
+        }
+    }
+    CHECK(passed_cases == total_cases,
+          "avx2 matmul_q1_58 matches scalar oracle within 1e-4 (random grid)");
+}
 #endif
 
 #if EOSLLM_HAVE_KERNEL_NEON
@@ -1491,6 +1552,63 @@ static void test_neon_q4_k_parity(void) {
         CHECK(approx_eq(cv[0], cs[0], 1e-4f),
               "neon matmul_q4_k matches scalar within 1e-4 (random input)");
     }
+}
+
+/* ------------------------------------------------------------------ */
+/* NEON matmul_q1_58 vs scalar oracle parity                          */
+/* ------------------------------------------------------------------ */
+static void test_neon_q1_58_parity(void) {
+    /* Parity: eosi_neon_matmul_q1_58 vs the scalar oracle over random
+     * A and real quantized ternary W, across a small (m,n,k) grid.
+     * K is a multiple of 160 (the q1_58 block size). Same 1e-4 style
+     * tolerance as the q4_k NEON parity test. */
+    const eos_quant_vt_t *vt = eos_quant_find("q1_58");
+    enum { M_MAX = 4, N_MAX = 2, K_MAX = 320 };
+    enum { N_TRIALS = 12 };
+    static const uint32_t k_grid[] = { 160, 320 };
+    static const uint32_t m_grid[] = { 1, 2, 4 };
+    static const uint32_t n_grid[] = { 1, 2 };
+    int trial;
+    int total_cases = 0, passed_cases = 0;
+
+    CHECK(vt != NULL, "q1_58 vt available for neon parity");
+    if (vt == NULL) return;
+
+    g_xs_state = 0x515800a2u;         /* same seed as the avx2 parity test */
+
+    for (trial = 0; trial < N_TRIALS; ++trial) {
+        uint32_t k = k_grid[trial % (sizeof(k_grid)/sizeof(k_grid[0]))];
+        uint32_t m = m_grid[trial % (sizeof(m_grid)/sizeof(m_grid[0]))];
+        uint32_t n = n_grid[trial % (sizeof(n_grid)/sizeof(n_grid[0]))];
+        float    a[M_MAX * K_MAX];
+        float    src[N_MAX * K_MAX];
+        uint8_t  b_q[N_MAX * (K_MAX / 160) * 36];
+        float    c_s[M_MAX * N_MAX];
+        float    c_v[M_MAX * N_MAX];
+        uint32_t i, j;
+        eos_status_t s;
+
+        for (i = 0; i < m * k; ++i) a[i]   = xs_rand_unit();
+        for (i = 0; i < n * k; ++i) src[i] = xs_rand_unit();
+
+        s = vt->quantize(src, b_q, n * k);
+        if (s != EOS_OK) { CHECK(0, "q1_58 quantize failed (neon parity)"); return; }
+
+        s = eosi_scalar_matmul_q1_58(a, b_q, c_s, m, n, k);
+        if (s != EOS_OK) { CHECK(0, "scalar matmul_q1_58 error (neon parity)"); return; }
+        s = eosi_neon_matmul_q1_58(a, b_q, c_v, m, n, k);
+        if (s != EOS_OK) { CHECK(0, "neon matmul_q1_58 error"); return; }
+
+        for (i = 0; i < m; ++i) {
+            for (j = 0; j < n; ++j) {
+                total_cases++;
+                if (approx_eq(c_v[i * n + j], c_s[i * n + j], 1e-4f))
+                    passed_cases++;
+            }
+        }
+    }
+    CHECK(passed_cases == total_cases,
+          "neon matmul_q1_58 matches scalar oracle within 1e-4 (random grid)");
 }
 #endif
 
@@ -1956,9 +2074,11 @@ int main(void) {
 #if EOSLLM_HAVE_KERNEL_AVX2
     test_avx2_q4_k_parity();
     test_avx2_q4_k_int8_parity();
+    test_avx2_q1_58_parity();
 #endif
 #if EOSLLM_HAVE_KERNEL_NEON
     test_neon_q4_k_parity();
+    test_neon_q1_58_parity();
 #endif
     fprintf(stdout, "\n%d/%d checks passed\n", g_total - g_failed, g_total);
     return g_failed == 0 ? 0 : 1;

@@ -17,6 +17,10 @@ eos_status_t eosi_neon_matmul_q4_k(const float *a, const void *b_q4,
                                    float *c,
                                    uint32_t m, uint32_t n, uint32_t k);
 
+eos_status_t eosi_neon_matmul_q1_58(const float *a, const void *b_q,
+                                    float *c,
+                                    uint32_t m, uint32_t n, uint32_t k);
+
 eos_status_t eosi_neon_matmul_q(const float *a, const void *b_q,
                                 eos_dtype_t b_dtype,
                                 float *c,
