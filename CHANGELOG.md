@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `mixed` and `calibrated` quant schemes now have real encode/decode paths and register at runtime (`eos_caps()` already reported them compiled in; both previously returned `EOS_E_UNSUPPORTED` from every vtable entry). `mixed` is a meta-scheme: it splits a tensor into 160-element segments, stores each at a concrete type (q8_0 or q1_58) chosen by a dynamic-range policy, and writes a self-describing manifest so dequant routes each segment to the right per-type kernel — reusing the existing q8_0/q1_58 encode and decode verbatim. `calibrated` gives each 160-element group its own activation-aware int8 scale (per-group max-abs), decodes correctly, and beats a single global uniform scale when per-group ranges differ. The full AWQ/GPTQ calibration *source* (per-channel scales from activation statistics) is deferred to the convert-time tool and keeps this on-disk format; see `docs/quant_schemes.md`. ABI-additive: no public symbol, vtable, or enum change (the `EOS_DT_MIXED` / `EOS_DT_CALIBRTD` enum values already existed). New unit tests: `test_mixed_roundtrip_and_dispatch`, `test_calibrated_roundtrip_and_beats_uniform`.
+
 ### Fixed
 
 - `eosllm-cli` refuses a `--n`, `--max-tokens` or `--ctx` value that is not a whole number >= 0 and exits 2, as `docs/cli.md` documents for bad arguments. The values went through `atoi()`, so `--n abc` and `--n -1` produced no tokens and exited 0, `--n 1e3` produced one token, and `--ctx 1k` ran with a 1-token context and failed after the first token.

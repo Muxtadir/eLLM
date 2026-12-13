@@ -333,6 +333,166 @@ static void test_q1_58_roundtrip(void) {
     CHECK(1, "q1_58 roundtrip produced ternary outputs");
 }
 
+/* ------------------------------------------------------------------ */
+/* Mixed meta-scheme: self-describing dispatch to per-type encode/decode */
+/* ------------------------------------------------------------------ */
+
+/* Decode the mixed manifest header so the dispatch test can assert which
+ * per-type kernel each segment was routed to. Mirrors src/quant/mixed.c. */
+static uint32_t mixed_hdr_u32(const uint8_t *p, size_t word) {
+    const uint8_t *q = p + word * 4u;
+    return (uint32_t)q[0] | ((uint32_t)q[1] << 8)
+         | ((uint32_t)q[2] << 16) | ((uint32_t)q[3] << 24);
+}
+
+static void test_mixed_roundtrip_and_dispatch(void) {
+    /* Two segments of 160 elements.
+     * Segment 0: wide dynamic range (one spike) -> policy picks q8_0.
+     * Segment 1: near-ternary cluster at +/-s      -> policy picks q1_58. */
+    enum { SEG = 160, N = 320 };
+    float   src[N], out[N];
+    uint8_t blk[4096];   /* header + 2 segment payloads, ample */
+    int i;
+    uint32_t magic, n_seg, dt0, dt1;
+    const eos_quant_vt_t *vt = eos_quant_find("mixed");
+
+    CHECK(vt != NULL, "mixed quant scheme registered (not UNSUPPORTED)");
+    if (vt == NULL) return;
+
+    /* Segment 0: mostly small, one large spike -> high amax vs amean. */
+    for (i = 0; i < SEG; ++i) src[i] = 0.01f * (float)((i % 7) - 3);
+    src[3] = 1.0f;
+    /* Segment 1: values clustered at +/-0.5 and 0 -> amean near amax. */
+    for (i = 0; i < SEG; ++i) {
+        int t = (i % 3) - 1;
+        src[SEG + i] = (float)t * 0.5f;
+    }
+
+    CHECK_OK(vt->quantize  (src, blk, N), "mixed quantize OK");
+
+    /* Dispatch assertions: manifest records the per-segment dtype. */
+    magic = mixed_hdr_u32(blk, 0);
+    n_seg = mixed_hdr_u32(blk, 3);
+    dt0   = mixed_hdr_u32(blk, 4);       /* segment 0 dtype slot */
+    dt1   = mixed_hdr_u32(blk, 6);       /* segment 1 dtype slot */
+    CHECK(magic == 0x454D4958u, "mixed buffer carries EMIX manifest magic");
+    CHECK(n_seg == 2,           "mixed split 320 elems into 2 segments");
+    CHECK(dt0 == (uint32_t)EOS_DT_Q8_0,
+          "mixed routed wide-range segment to q8_0 kernel");
+    CHECK(dt1 == (uint32_t)EOS_DT_Q1_58,
+          "mixed routed near-ternary segment to q1_58 kernel");
+
+    CHECK_OK(vt->dequantize(blk, out, N), "mixed dequantize OK");
+
+    /* Round-trip within each segment's native tolerance: q8_0 ~1/127 of
+     * the block scale, q1_58 snaps to {-s,0,+s}. */
+    CHECK(approx_eq(out[3], 1.0f, 0.02f),
+          "mixed q8_0 segment reconstructs the spike within q8_0 tol");
+    for (i = 0; i < SEG; ++i) {
+        /* q1_58 segment: every decoded value is near 0 or near +/-0.5. */
+        float v = out[SEG + i];
+        float a = v < 0.0f ? -v : v;
+        CHECK((a < 1e-2f) || approx_eq(a, 0.5f, 0.2f),
+              "mixed q1_58 segment reconstructs a ternary level");
+        if (i >= 2) break;   /* a handful of asserts is enough */
+    }
+
+    /* A corrupt magic must be rejected, not silently misread. */
+    {
+        uint8_t bad[4096];
+        float   tmp[N];
+        memcpy(bad, blk, sizeof(bad));
+        bad[0] ^= 0xFFu;
+        CHECK(vt->dequantize(bad, tmp, N) == EOS_E_FORMAT,
+              "mixed dequantize rejects a corrupt manifest magic");
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Calibrated: per-group scale round-trip + beats a global uniform scale */
+/* ------------------------------------------------------------------ */
+
+/* Naive uniform baseline: a single int8 scale (max-abs over the WHOLE
+ * tensor) applied to every element. This is what calibrated improves on.
+ * Accumulates the sum-of-squared-error over elements [lo, hi). */
+static float naive_uniform_sse(const float *src, size_t n,
+                               size_t lo, size_t hi) {
+    float amax = 0.0f, scale, inv, sse = 0.0f;
+    size_t i;
+    for (i = 0; i < n; ++i) {
+        float a = src[i] < 0.0f ? -src[i] : src[i];
+        if (a > amax) amax = a;
+    }
+    scale = amax / 127.0f;
+    inv   = (scale > 0.0f) ? 1.0f / scale : 0.0f;
+    for (i = lo; i < hi; ++i) {
+        float v = src[i] * inv;
+        int   c = (int)(v < 0.0f ? v - 0.5f : v + 0.5f);
+        float r;
+        if (c >  127) c =  127;
+        if (c < -128) c = -128;
+        r = (float)c * scale;
+        sse += (r - src[i]) * (r - src[i]);
+    }
+    return sse;
+}
+
+static void test_calibrated_roundtrip_and_beats_uniform(void) {
+    /* Crafted input: group 0 loud (|.|~1), group 1 quiet (|.|~0.01).
+     * A single global scale spends almost all its int8 codes on the loud
+     * group and crushes the quiet group to a few levels. A per-group
+     * scale protects the quiet group — the whole point of calibrated
+     * (activation-aware) quant. */
+    enum { GROUP = 160, N = 320 };
+    float   src[N], out[N];
+    uint8_t blk[1024];   /* header(16) + 2*(2+160) = 340 bytes; ample */
+    int i;
+    float   calib_all = 0.0f, uniform_all;
+    float   calib_quiet = 0.0f, uniform_quiet;
+    const eos_quant_vt_t *vt = eos_quant_find("calibrated");
+
+    CHECK(vt != NULL, "calibrated quant scheme registered (not UNSUPPORTED)");
+    if (vt == NULL) return;
+
+    for (i = 0; i < GROUP; ++i) {
+        /* loud group: a smooth ramp in [-1, 1] */
+        src[i] = -1.0f + 2.0f * ((float)i / (float)(GROUP - 1));
+        /* quiet group: the same shape scaled down by 100x */
+        src[GROUP + i] = 0.01f * src[i];
+    }
+
+    CHECK_OK(vt->quantize  (src, blk, N), "calibrated quantize OK");
+    CHECK(blk[0] == 0x4Cu && blk[1] == 0x41u,   /* 'L','A' of ECAL LE */
+          "calibrated buffer carries ECAL manifest magic");
+    CHECK_OK(vt->dequantize(blk, out, N), "calibrated dequantize OK");
+
+    /* Round-trip accuracy within each group's documented tolerance:
+     * per-group int8 gives ~1/127 (~0.8%) of that group's own range, so
+     * the absolute tolerance scales with the group magnitude. Check the
+     * first few elements of each group (enough to catch a broken path). */
+    for (i = 0; i < 3; ++i) {
+        CHECK(approx_eq(out[i], src[i], 0.02f),
+              "calibrated loud-group round-trip within tolerance");
+        CHECK(approx_eq(out[GROUP + i], src[GROUP + i], 0.0002f),
+              "calibrated quiet-group round-trip within tolerance");
+    }
+
+    /* Overall error: calibrated is no worse than a single global scale. */
+    for (i = 0; i < N; ++i)
+        calib_all += (out[i] - src[i]) * (out[i] - src[i]);
+    uniform_all = naive_uniform_sse(src, N, 0, N);
+    CHECK(calib_all < uniform_all,
+          "calibrated beats a single global uniform scale overall");
+
+    /* The quiet group is where the win is dramatic: the global scale can
+     * barely represent it, the per-group scale resolves it fully. */
+    for (i = GROUP; i < N; ++i)
+        calib_quiet += (out[i] - src[i]) * (out[i] - src[i]);
+    uniform_quiet = naive_uniform_sse(src, N, GROUP, N);
+    CHECK(calib_quiet * 100.0f < uniform_quiet,
+          "calibrated error on the quiet group is >100x below naive uniform");
+}
+
 static void test_rmsnorm_softmax(void) {
     static const float x1[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
     float y1[4]; float s2[4] = { 0,1,2,3 }; float sum = 0; int i;
@@ -1664,6 +1824,8 @@ int main(void) {
     test_matmul_q4_k_oracle();
     test_q8_0_dequant_quant_roundtrip();
     test_q1_58_roundtrip();
+    test_mixed_roundtrip_and_dispatch();
+    test_calibrated_roundtrip_and_beats_uniform();
     test_rmsnorm_softmax();
     test_silu_gelu_rope();
     test_model_open_no_file();

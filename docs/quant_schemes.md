@@ -31,13 +31,49 @@ x86; `make bench-diff` re-evaluates this on every PR.
 | Scheme | dtype enum     | Block elems | Bytes/block | Status                              |
 |--------|----------------|-------------|-------------|-------------------------------------|
 | q1_58  | `EOS_DT_Q1_58` | 160         | 36          | Full: BitNet-style ternary {-1,0,+1}, 5 trits/byte (3⁵=243<256), absmean quant. |
+| mixed  | `EOS_DT_MIXED` | 160 (seg)   | variable    | Full: meta-scheme. Each 160-element segment is stored at a concrete type (q8_0 or q1_58) chosen by a dynamic-range policy; a self-describing manifest header records the per-segment dtype so dequant routes each segment to the right per-type kernel. Reuses the existing q8_0 / q1_58 encode+decode verbatim. |
+| calibrated | `EOS_DT_CALIBRTD` | 160 (group) | 162     | Minimal calibrated path: per-group (160) activation-aware int8 scale, self-describing header (`f16` scale + 160 `int8` codes per group). Decodes correctly and beats a single global uniform scale whenever per-group ranges differ. |
+
+### `mixed` on-disk format
+
+A `mixed` buffer is self-describing — no external `.eosm` manifest is
+needed to decode it:
+
+```
+header:   u32 magic("EMIX") | u32 version | u32 policy | u32 n_seg
+per seg:  u32 dtype | u32 n_elements          (× n_seg)
+payload:  each segment's packed bytes, back-to-back, sized by that
+          scheme's own layout (elements_per_block / bytes_per_block)
+```
+
+The encoder's built-in policy (`POLICY_DYNRANGE`) sends near-ternary
+segments (peak close to abs-mean) to `q1_58` and everything else to
+`q8_0`. Decode trusts the per-segment dtype, not the policy id, so a new
+policy can be added without a format break. Multi-byte header fields are
+packed little-endian via fixed byte-wise helpers for host portability.
+
+### `calibrated` scope: implemented vs deferred
+
+**Implemented (this change):** the runtime-decodable calibrated *format*
+and a correct, self-contained encode that gives each 160-element group
+its own scale derived from the group's max-abs. Per-group range
+adaptation is the core move AWQ/GPTQ make — it stops a loud group from
+crushing a quiet neighbour — and it provably beats a single global
+("naive uniform") scale when per-group ranges differ (see the
+`test_calibrated_roundtrip_and_beats_uniform` unit test, where the quiet
+group's error drops >100×).
+
+**Deferred (full AWQ/GPTQ):** the *source* of each group's scale. True
+AWQ/GPTQ derive per-channel scales from calibration activation
+statistics gathered by running sample inputs through the model, which is
+a tool-side pass (`tools/eosllm-quant-lab`) needing sample data the
+runtime does not carry. Swapping calibration-derived scales in is an
+**encode-only** change that keeps this exact on-disk format, so the
+runtime decode path does not change when it lands.
 
 ## Scaffolded (Phase 2 follow-ups)
 
 - `q2_k` — GGUF 2-bit K-quant; planned implementation mirrors q4_k.
-- `mixed` — per-tensor / per-channel scheme dispatch via `.eosm` manifest.
-- `calibrated` — AWQ/GPTQ-style applied at convert time; runtime
-  multiplies the underlying scheme's dequant by per-group scales.
 
 ## Adding a new scheme
 
