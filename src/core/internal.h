@@ -74,6 +74,11 @@ typedef struct eosi_registry {
 /* The single process-wide registry. Defined in src/core/registry.c. */
 eosi_registry_t *eosi_registry(void);
 
+/* Absolute deadline (monotonic ns) currently set on the session, or 0
+ * if none. Read by the deadline scheduler at each step boundary.
+ * Defined in src/core/session.c. */
+uint64_t eosi_session_deadline_abs_ns(const eos_session_t *session);
+
 /* Convenience wrappers for the shim, used everywhere in src/. */
 void    *eosi_alloc(size_t bytes, size_t alignment);
 void     eosi_free (void *ptr);

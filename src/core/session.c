@@ -173,13 +173,23 @@ eos_status_t eos_session_open(eos_model_t                *model,
             EOSI_LOG_ERROR("session_open: scheduler open failed");
             eos_session_close(s); return rc;
         }
-        if (s->text != NULL && strcmp(s->sched_vt->name, "greedy") == 0) {
-            float *logits = (float *)eosi_alloc(s->text->n_vocab * sizeof(float), 16);
-            if (logits == NULL) {
-                EOSI_LOG_ERROR("session_open: alloc failed for greedy logits buffer");
-                eos_session_close(s); return EOS_E_OUT_OF_MEMORY;
+        if (s->text != NULL) {
+            /* Both the greedy and deadline schedulers run the same text
+             * decode, so both need the decoder state and a logits
+             * scratch attached. */
+            int is_greedy   = (strcmp(s->sched_vt->name, "greedy")   == 0);
+            int is_deadline = (strcmp(s->sched_vt->name, "deadline") == 0);
+            if (is_greedy || is_deadline) {
+                float *logits = (float *)eosi_alloc(
+                    s->text->n_vocab * sizeof(float), 16);
+                if (logits == NULL) {
+                    EOSI_LOG_ERROR("session_open: alloc failed for scheduler "
+                                   "logits buffer");
+                    eos_session_close(s); return EOS_E_OUT_OF_MEMORY;
+                }
+                if (is_greedy) eosi_greedy_attach  (s->sched_state, s->text, logits);
+                else           eosi_deadline_attach(s->sched_state, s->text, logits);
             }
-            eosi_greedy_attach(s->sched_state, s->text, logits);
         }
     }
 
@@ -238,8 +248,11 @@ eos_status_t eos_session_feed(eos_session_t      *session,
         }
         session->pending_token = ids[n - 1];
         session->has_pending   = 1;
-        if (session->sched_state != NULL) {
-            eosi_greedy_seed(session->sched_state, ids[n - 1]);
+        if (session->sched_state != NULL && session->sched_vt != NULL) {
+            if (strcmp(session->sched_vt->name, "deadline") == 0)
+                eosi_deadline_seed(session->sched_state, ids[n - 1]);
+            else
+                eosi_greedy_seed(session->sched_state, ids[n - 1]);
         }
         eosi_free(ids);
     }
@@ -259,6 +272,11 @@ eos_status_t eos_session_step(eos_session_t *session, uint32_t *out_token) {
         session->has_pending   = 1;
     }
     return s;
+}
+
+uint64_t eosi_session_deadline_abs_ns(const eos_session_t *session) {
+    if (session == NULL) return 0;
+    return session->deadline_abs_ns;
 }
 
 eos_status_t eos_session_set_deadline(eos_session_t *session,

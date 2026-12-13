@@ -72,5 +72,5 @@ EOSLLM_HAVE_FORMAT_GGUF ?= 1
 # Schedulers
 # ---------------------------------------------------------------------
 EOSLLM_HAVE_SCHED_GREEDY   ?= 1
-EOSLLM_HAVE_SCHED_DEADLINE ?= 0
+EOSLLM_HAVE_SCHED_DEADLINE ?= 1
 EOSLLM_HAVE_SCHED_BATCHED  ?= 0

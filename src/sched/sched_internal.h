@@ -22,4 +22,14 @@ eos_status_t eosi_speculative_init(void);
 void eosi_greedy_attach(void *state, void *text, float *logits);
 void eosi_greedy_seed  (void *state, uint32_t token);
 
+/* Deadline scheduler attach/seed helpers (used by session.c), mirroring
+ * the greedy ones. The deadline scheduler also reads its owning
+ * session's deadline, captured at open time. */
+void eosi_deadline_attach(void *state, void *text, float *logits);
+void eosi_deadline_seed  (void *state, uint32_t token);
+
+/* Pure predicate (exposed for deterministic unit tests): is the given
+ * absolute deadline reached at now_ns? 0 deadline or 0 clock ⇒ never. */
+int eosi_deadline_expired(uint64_t deadline_abs_ns, uint64_t now_ns);
+
 #endif

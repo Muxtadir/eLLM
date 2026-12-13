@@ -131,8 +131,33 @@ host build.
 | `EOSLLM_HAVE_FORMAT_EOSM`       | ON      | Native `.eosm` file format reader/writer.         |
 | `EOSLLM_HAVE_FORMAT_GGUF`       | ON      | Read-only GGUF for bring-up.                      |
 | `EOSLLM_HAVE_SCHED_GREEDY`      | ON      | Single-stream greedy scheduler.                   |
-| `EOSLLM_HAVE_SCHED_DEADLINE`    | OFF     | Deadline-driven real-time scheduler.              |
+| `EOSLLM_HAVE_SCHED_DEADLINE`    | ON      | Deadline-driven real-time scheduler.              |
 | `EOSLLM_HAVE_SCHED_BATCHED`     | OFF     | Continuous batching with paged KV.                |
+
+### Deadline scheduler semantics
+
+Selected with `eos_session_params_t.scheduler = "deadline"`. It runs
+the identical greedy decode as the `"greedy"` scheduler but honours the
+session's real-time deadline, set with
+`eos_session_set_deadline(session, ns_from_now)` (0 clears it).
+
+- **No deadline / deadline not yet reached** — behaves exactly like the
+  greedy scheduler: `eos_session_step` produces the same token stream.
+- **Deadline reached at a step boundary** — `eos_session_step` returns
+  `EOS_E_DEADLINE` *before* running the decode, without writing
+  `*out_token` and without advancing scheduler state. The real-time
+  caller keeps the CPU, does its own work, then extends or clears the
+  deadline and calls `eos_session_step` again; the scheduler resumes at
+  exactly the step it stopped on, so no token is dropped or duplicated.
+
+The clock is read through the OS time hook
+(`eos_os_shim_t.now_ns`) — no extra dependency. A build whose shim has
+no clock (reports `now == 0`) never trips a deadline.
+
+Preemption is at the per-step (per-token) boundary, which is the
+natural layer-group boundary for a single-token decode. Finer-grained
+mid-layer preemption (yielding between individual transformer layers)
+is deferred until the matmul kernels expose interior preemption points.
 
 ## Roadmap
 

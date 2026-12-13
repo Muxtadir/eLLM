@@ -19,6 +19,7 @@
 #include "core/internal.h"
 #include "core/model_internal.h"
 #include "format/eosm/eosm_internal.h"
+#include "sched/sched_internal.h"
 #if EOSLLM_HAVE_KERNEL_AVX2
 #include "kernels/avx2/avx2_internal.h"
 #endif
@@ -1647,12 +1648,321 @@ static void test_jsonl_protocol_shape(void) {
           "jsonl: non-object rejected");
 }
 
+/* ================================================================== */
+/* Phase 4: deadline-driven scheduler                                  */
+/* ================================================================== */
+
+/*
+ * A controllable monotonic clock. The deadline scheduler reads the
+ * time through the OS shim's now_ns hook; by installing a shim whose
+ * now_ns returns this global counter (and delegating every other field
+ * to the already-installed POSIX shim) the deadline trigger becomes a
+ * function of a value the test sets, NOT of real elapsed wall-clock
+ * time. That is what keeps the deadline tests deterministic and keeps
+ * `make determinism` byte-identical across runs.
+ */
+static uint64_t     g_mock_now_ns = 0;
+static eos_os_shim_t g_clock_shim;        /* POSIX shim + overridden now_ns */
+
+static uint64_t mock_now_ns(void) { return g_mock_now_ns; }
+
+/*
+ * Install the controllable clock. Must run before the registry is
+ * frozen by the first eos_session_open(). Copies the live POSIX shim
+ * so alloc/free/file/log behave exactly as before; only now_ns is
+ * swapped. Returns 1 on success.
+ */
+static int dl_install_clock(void) {
+    eosi_registry_t *r = eosi_registry();
+    if (!r->os_provided) return 0;
+    g_clock_shim        = r->os;      /* inherit real alloc/free/file/log */
+    g_clock_shim.now_ns = mock_now_ns;
+    g_mock_now_ns       = 1;          /* non-zero: a real monotonic reading */
+    return eos_os_provide(&g_clock_shim) == EOS_OK;
+}
+
+/* ---- A tiny deterministic f32 transformer as an in-memory model ---- */
+/*
+ * Llama-class shapes small enough to hand-build but exercising the
+ * full decode path (embedding, 1 attention+FFN layer, final norm +
+ * output projection). All weights are fixed f32 constants so the
+ * greedy argmax is fully reproducible.
+ */
+/* n_vocab is deliberately >= 3*n_embd + n_ff so the text decoder's
+ * output-stage scratch (sized from n_vocab) covers the per-step work
+ * buffers; a smaller vocab trips an unrelated scratch-sizing assert in
+ * the reference decoder on toy models. */
+#define DL_VOCAB  20u
+#define DL_EMBD   4u
+#define DL_HEAD   2u
+#define DL_HDIM   2u   /* EMBD / HEAD */
+#define DL_FF     4u
+#define DL_LAYER  1u
+#define DL_CTX    16u
+
+static float dl_tok_embd[DL_VOCAB * DL_EMBD];  /* [vocab][embd] */
+static float dl_out_norm[DL_EMBD];
+static float dl_attn_norm[DL_EMBD];
+static float dl_ffn_norm[DL_EMBD];
+static float dl_wq[DL_EMBD * DL_EMBD];
+static float dl_wk[DL_EMBD * DL_EMBD];
+static float dl_wv[DL_EMBD * DL_EMBD];
+static float dl_wo[DL_EMBD * DL_EMBD];
+static float dl_wg[DL_FF * DL_EMBD];
+static float dl_wu[DL_FF * DL_EMBD];
+static float dl_wd[DL_EMBD * DL_FF];
+
+static eos_tensor_t dl_t_embd, dl_t_onorm, dl_t_anorm, dl_t_fnorm;
+static eos_tensor_t dl_t_wq, dl_t_wk, dl_t_wv, dl_t_wo, dl_t_wg, dl_t_wu, dl_t_wd;
+static int dl_model_inited = 0;
+
+static void dl_fill(float *p, size_t n, float base, float step) {
+    size_t i;
+    for (i = 0; i < n; ++i) p[i] = base + step * (float)i;
+}
+
+static void dl_set_vec(eos_tensor_t *t, const char *name, float *data,
+                       uint32_t n) {
+    t->name = name; t->dtype = EOS_DT_F32; t->rank = 1;
+    t->dims[0] = n; t->data = data; t->data_bytes = n * sizeof(float);
+}
+
+/* A weight matrix stored [rows=out][cols=in]; GGUF dims are [in, out]. */
+static void dl_set_mat(eos_tensor_t *t, const char *name, float *data,
+                       uint32_t in_dim, uint32_t out_dim) {
+    t->name = name; t->dtype = EOS_DT_F32; t->rank = 2;
+    t->dims[0] = in_dim; t->dims[1] = out_dim;
+    t->data = data; t->data_bytes = (size_t)in_dim * out_dim * sizeof(float);
+}
+
+static void dl_model_init(void) {
+    if (dl_model_inited) return;
+    /* Distinct, non-degenerate weights so argmax is well separated. */
+    dl_fill(dl_tok_embd, DL_VOCAB * DL_EMBD, -0.5f, 0.07f);
+    dl_fill(dl_out_norm, DL_EMBD, 1.0f, 0.1f);
+    dl_fill(dl_attn_norm, DL_EMBD, 0.9f, 0.05f);
+    dl_fill(dl_ffn_norm, DL_EMBD, 1.1f, -0.03f);
+    dl_fill(dl_wq, DL_EMBD * DL_EMBD, 0.10f, 0.011f);
+    dl_fill(dl_wk, DL_EMBD * DL_EMBD, -0.20f, 0.013f);
+    dl_fill(dl_wv, DL_EMBD * DL_EMBD, 0.05f, 0.017f);
+    dl_fill(dl_wo, DL_EMBD * DL_EMBD, -0.07f, 0.019f);
+    dl_fill(dl_wg, DL_FF * DL_EMBD, 0.03f, 0.009f);
+    dl_fill(dl_wu, DL_FF * DL_EMBD, -0.04f, 0.015f);
+    dl_fill(dl_wd, DL_EMBD * DL_FF, 0.06f, 0.012f);
+
+    dl_set_mat(&dl_t_embd, "token_embd.weight", dl_tok_embd, DL_EMBD, DL_VOCAB);
+    dl_set_vec(&dl_t_onorm, "output_norm.weight", dl_out_norm, DL_EMBD);
+    dl_set_vec(&dl_t_anorm, "blk.0.attn_norm.weight", dl_attn_norm, DL_EMBD);
+    dl_set_vec(&dl_t_fnorm, "blk.0.ffn_norm.weight", dl_ffn_norm, DL_EMBD);
+    dl_set_mat(&dl_t_wq, "blk.0.attn_q.weight",      dl_wq, DL_EMBD, DL_EMBD);
+    dl_set_mat(&dl_t_wk, "blk.0.attn_k.weight",      dl_wk, DL_EMBD, DL_EMBD);
+    dl_set_mat(&dl_t_wv, "blk.0.attn_v.weight",      dl_wv, DL_EMBD, DL_EMBD);
+    dl_set_mat(&dl_t_wo, "blk.0.attn_output.weight", dl_wo, DL_EMBD, DL_EMBD);
+    dl_set_mat(&dl_t_wg, "blk.0.ffn_gate.weight",    dl_wg, DL_EMBD, DL_FF);
+    dl_set_mat(&dl_t_wu, "blk.0.ffn_up.weight",      dl_wu, DL_EMBD, DL_FF);
+    dl_set_mat(&dl_t_wd, "blk.0.ffn_down.weight",    dl_wd, DL_FF, DL_EMBD);
+    dl_model_inited = 1;
+}
+
+static const eos_tensor_t *dl_tbn(const void *impl, const char *n) {
+    (void)impl;
+    if (n == NULL) return NULL;
+    if (!strcmp(n, dl_t_embd.name))  return &dl_t_embd;
+    if (!strcmp(n, dl_t_onorm.name)) return &dl_t_onorm;
+    if (!strcmp(n, dl_t_anorm.name)) return &dl_t_anorm;
+    if (!strcmp(n, dl_t_fnorm.name)) return &dl_t_fnorm;
+    if (!strcmp(n, dl_t_wq.name))    return &dl_t_wq;
+    if (!strcmp(n, dl_t_wk.name))    return &dl_t_wk;
+    if (!strcmp(n, dl_t_wv.name))    return &dl_t_wv;
+    if (!strcmp(n, dl_t_wo.name))    return &dl_t_wo;
+    if (!strcmp(n, dl_t_wg.name))    return &dl_t_wg;
+    if (!strcmp(n, dl_t_wu.name))    return &dl_t_wu;
+    if (!strcmp(n, dl_t_wd.name))    return &dl_t_wd;
+    return NULL;
+}
+static size_t dl_num_tensors(const void *impl) { (void)impl; return 11; }
+static const eos_tensor_t *dl_tensor(const void *impl, size_t i) {
+    (void)impl; (void)i; return NULL;   /* decoder only uses tensor_by_name */
+}
+static const char *dl_meta_str(const void *impl, const char *k) {
+    (void)impl;
+    if (!strcmp(k, "general.architecture")) return "llama";
+    return NULL;
+}
+static eos_status_t dl_meta_u64(const void *impl, const char *k, uint64_t *o) {
+    (void)impl;
+    if (!strcmp(k, "llama.embedding_length"))      { *o = DL_EMBD;  return EOS_OK; }
+    if (!strcmp(k, "llama.block_count"))           { *o = DL_LAYER; return EOS_OK; }
+    if (!strcmp(k, "llama.attention.head_count"))  { *o = DL_HEAD;  return EOS_OK; }
+    if (!strcmp(k, "llama.feed_forward_length"))   { *o = DL_FF;    return EOS_OK; }
+    if (!strcmp(k, "llama.context_length"))        { *o = DL_CTX;   return EOS_OK; }
+    if (!strcmp(k, "tokenizer.ggml.eos_token_id")) { *o = DL_VOCAB - 1; return EOS_OK; }
+    return EOS_E_NOT_FOUND;
+}
+static eos_status_t dl_meta_f32(const void *impl, const char *k, float *o) {
+    (void)impl; (void)k; (void)o; return EOS_E_NOT_FOUND;
+}
+/* Minimal BPE vocab so session_open's tokenizer stage succeeds. The
+ * decode tests drive eos_session_step directly and never tokenize, but
+ * eos_session_open still opens the tokenizer. */
+static char        dl_vocab_buf[DL_VOCAB][4];     /* "t00".."t19" + eos */
+static const char *dl_vocab_str[DL_VOCAB];
+static int         dl_vocab_ready = 0;
+static void dl_vocab_build(void) {
+    unsigned j;
+    if (dl_vocab_ready) return;
+    for (j = 0; j < DL_VOCAB; ++j) {
+        if (j == DL_VOCAB - 1) { dl_vocab_str[j] = "<|E|>"; continue; }
+        dl_vocab_buf[j][0] = 't';
+        dl_vocab_buf[j][1] = (char)('0' + (j / 10));
+        dl_vocab_buf[j][2] = (char)('0' + (j % 10));
+        dl_vocab_buf[j][3] = '\0';
+        dl_vocab_str[j] = dl_vocab_buf[j];
+    }
+    dl_vocab_ready = 1;
+}
+static eos_status_t dl_meta_arr_str(const void *i, const char *k,
+                                    const char **o, size_t *n) {
+    (void)i;
+    dl_vocab_build();
+    if (!strcmp(k, "tokenizer.ggml.tokens")) {
+        size_t j, cap = (*n < DL_VOCAB) ? *n : DL_VOCAB;
+        if (o != NULL) for (j = 0; j < cap; ++j) o[j] = dl_vocab_str[j];
+        *n = DL_VOCAB;
+        return EOS_OK;
+    }
+    if (!strcmp(k, "tokenizer.ggml.merges")) { *n = 0; return EOS_OK; }
+    return EOS_E_NOT_FOUND;
+}
+static eos_status_t dl_meta_arr_u32(const void *i, const char *k,
+                                    uint32_t *o, size_t *n) {
+    (void)i;
+    if (!strcmp(k, "tokenizer.ggml.token_type")) {
+        size_t j, cap = (*n < DL_VOCAB) ? *n : DL_VOCAB;
+        if (o != NULL) for (j = 0; j < cap; ++j) o[j] = (j == DL_VOCAB - 1) ? 3u : 1u;
+        *n = DL_VOCAB;
+        return EOS_OK;
+    }
+    return EOS_E_NOT_FOUND;
+}
+static void dl_close(void *impl) { (void)impl; }
+
+static const eosi_model_ops_t k_dl_ops = {
+    dl_close, dl_num_tensors, dl_tensor, dl_tbn,
+    dl_meta_str, dl_meta_u64, dl_meta_f32,
+    dl_meta_arr_str, dl_meta_arr_u32
+};
+
+/* Open a session on the tiny model with a named scheduler. */
+static eos_session_t *dl_open(const char *sched, eos_model_t *model) {
+    eos_session_params_t p;
+    eos_session_t *s = NULL;
+    memset(&p, 0, sizeof(p));
+    p.max_context = DL_CTX;
+    p.scheduler   = sched;
+    if (eos_session_open(model, &p, &s) != EOS_OK) return NULL;
+    return s;
+}
+
+static void test_deadline_pure_predicate(void) {
+    /* The deadline trigger is a pure function of (deadline, now). */
+    CHECK(eosi_deadline_expired(0, 100) == 0, "deadline: 0 deadline never expires");
+    CHECK(eosi_deadline_expired(100, 0) == 0, "deadline: 0 clock never expires");
+    CHECK(eosi_deadline_expired(100, 99) == 0, "deadline: before deadline -> live");
+    CHECK(eosi_deadline_expired(100, 100) == 1, "deadline: at deadline -> expired");
+    CHECK(eosi_deadline_expired(100, 101) == 1, "deadline: past deadline -> expired");
+}
+
+static void test_deadline_caps(void) {
+    eos_caps_t caps;
+    CHECK_OK(eos_caps(&caps), "deadline: eos_caps OK");
+    CHECK(caps.have_s_deadline == 1,
+          "deadline: schedulers.deadline reported usable (caps bit set)");
+}
+
+/*
+ * (a) No deadline set: the deadline scheduler must emit the SAME token
+ *     stream as greedy, step for step.
+ * (b) Deadline reached: step() returns EOS_E_DEADLINE at the boundary
+ *     without consuming a token; after the deadline is cleared, the very
+ *     next token equals what greedy would have produced at that step.
+ */
+static void test_deadline_scheduler_behavior(void) {
+    eos_model_t model_g, model_d;
+    eos_session_t *sg, *sd;
+    uint32_t tg[6], td[6];
+    int i, n = 6;
+    eos_status_t s;
+
+    dl_model_init();
+    model_g.ops = &k_dl_ops; model_g.impl = NULL;
+    model_d.ops = &k_dl_ops; model_d.impl = NULL;
+
+    /* --- (a) identical-to-greedy with no deadline --- */
+    sg = dl_open("greedy",   &model_g);
+    sd = dl_open("deadline", &model_d);
+    CHECK(sg != NULL, "deadline: greedy session opens on tiny model");
+    CHECK(sd != NULL, "deadline: deadline session opens on tiny model");
+    if (sg == NULL || sd == NULL) { eos_session_close(sg); eos_session_close(sd); return; }
+
+    g_mock_now_ns = 1000;             /* well before any deadline */
+    for (i = 0; i < n; ++i) {
+        eos_status_t a = eos_session_step(sg, &tg[i]);
+        eos_status_t b = eos_session_step(sd, &td[i]);
+        CHECK(a == EOS_OK && b == EOS_OK, "deadline: both step OK (no deadline)");
+        CHECK(tg[i] == td[i], "deadline: token matches greedy step-for-step");
+        CHECK(tg[i] < DL_VOCAB, "deadline: token id within vocab");
+    }
+    eos_session_close(sg);
+    eos_session_close(sd);
+
+    /* --- (b) deterministic deadline trigger via the mock clock --- */
+    sd = dl_open("deadline", &model_d);
+    CHECK(sd != NULL, "deadline: reopen deadline session");
+    if (sd == NULL) return;
+
+    /* Set a deadline 500 ns from "now" (now == 1000 -> abs 1500). */
+    g_mock_now_ns = 1000;
+    CHECK_OK(eos_session_set_deadline(sd, 500), "deadline: set 500ns deadline");
+
+    /* Two steps while there is time: clock stays at 1000 < 1500. */
+    s = eos_session_step(sd, &td[0]);
+    CHECK(s == EOS_OK, "deadline: step 0 runs (time remaining)");
+    s = eos_session_step(sd, &td[1]);
+    CHECK(s == EOS_OK, "deadline: step 1 runs (time remaining)");
+
+    /* Advance the clock past the deadline: the next step must yield. */
+    g_mock_now_ns = 2000;             /* 2000 >= 1500 */
+    s = eos_session_step(sd, &td[2]);
+    CHECK(s == EOS_E_DEADLINE,
+          "deadline: step returns EOS_E_DEADLINE once clock passes deadline");
+
+    /* Deterministic & non-consuming: repeating while still over the
+     * deadline yields again, state unchanged. */
+    s = eos_session_step(sd, &td[2]);
+    CHECK(s == EOS_E_DEADLINE,
+          "deadline: still over deadline -> yields again (no token consumed)");
+
+    /* Clear the deadline: the scheduler resumes at exactly the step it
+     * stopped on and produces the greedy token for that position. */
+    CHECK_OK(eos_session_set_deadline(sd, 0), "deadline: clear deadline");
+    s = eos_session_step(sd, &td[2]);
+    CHECK(s == EOS_OK, "deadline: resumes after deadline cleared");
+    CHECK(td[2] == tg[2],
+          "deadline: resumed token equals greedy token for that step");
+    eos_session_close(sd);
+}
+
 /* ------------------------------------------------------------------ */
 
 int main(void) {
     fprintf(stdout, "eosllm Phase 0/1/2 unit tests — version %s, ABI %d\n",
             eos_version_string(), eos_abi_version());
     test_init_defaults();
+    /* Install the controllable clock BEFORE the first session open
+     * freezes the registry. Harmless on builds without the deadline
+     * scheduler (the clock simply goes unread). */
+    CHECK(dl_install_clock() == 1, "deadline: controllable clock installed");
     test_version_and_caps();
     test_status_strings();
     test_session_lifecycle();
@@ -1678,6 +1988,9 @@ int main(void) {
     test_backend_available();
     test_gguf_synthetic_roundtrip();
     test_jsonl_protocol_shape();
+    test_deadline_pure_predicate();
+    test_deadline_caps();
+    test_deadline_scheduler_behavior();
 #if EOSLLM_HAVE_KERNEL_AVX2
     test_avx2_q4_k_parity();
     test_avx2_q4_k_int8_parity();
