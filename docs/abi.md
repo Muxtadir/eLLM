@@ -180,6 +180,21 @@ A model file declares which capabilities it requires; loading a file whose
 required capabilities are not in `eos_caps()` fails with
 `EOS_E_UNSUPPORTED` rather than silently misbehaving.
 
+### Schedulers (`eos_session_params_t.scheduler`)
+
+A scheduler is chosen by name through the existing `scheduler` field of
+`eos_session_params_t`; no new exported symbol is added when a scheduler
+is implemented. As of Phase 5 the names `"greedy"` (default) and
+`"batched"` are available on a default build, and `eos_caps().have_s_batched`
+reports whether the batched scheduler was compiled in
+(`EOSLLM_HAVE_SCHED_BATCHED`, now on by default). The `"batched"`
+scheduler multiplexes several sessions over one weight set with a paged
+KV cache; a batched session's per-token output is token-for-token
+identical to what `"greedy"` would produce for the same inputs
+(batching changes throughput, not results). This is an **additive**
+change: existing hosts that leave `scheduler` NULL keep the greedy
+behaviour unchanged.
+
 ## What is **not** in the ABI
 
 - Internal headers under `src/` are not part of the ABI even if

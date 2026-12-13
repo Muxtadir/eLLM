@@ -181,6 +181,14 @@ eos_status_t eos_session_open(eos_model_t                *model,
             }
             eosi_greedy_attach(s->sched_state, s->text, logits);
         }
+        if (s->text != NULL && strcmp(s->sched_vt->name, "batched") == 0) {
+            float *logits = (float *)eosi_alloc(s->text->n_vocab * sizeof(float), 16);
+            if (logits == NULL) {
+                EOSI_LOG_ERROR("session_open: alloc failed for batched logits buffer");
+                eos_session_close(s); return EOS_E_OUT_OF_MEMORY;
+            }
+            eosi_batched_attach(s->sched_state, s->text, logits);
+        }
     }
 
     *out_session = s;
@@ -238,8 +246,11 @@ eos_status_t eos_session_feed(eos_session_t      *session,
         }
         session->pending_token = ids[n - 1];
         session->has_pending   = 1;
-        if (session->sched_state != NULL) {
-            eosi_greedy_seed(session->sched_state, ids[n - 1]);
+        if (session->sched_state != NULL && session->sched_vt != NULL) {
+            if (strcmp(session->sched_vt->name, "batched") == 0)
+                eosi_batched_seed(session->sched_state, ids[n - 1]);
+            else
+                eosi_greedy_seed(session->sched_state, ids[n - 1]);
         }
         eosi_free(ids);
     }

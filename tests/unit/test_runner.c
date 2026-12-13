@@ -1649,6 +1649,430 @@ static void test_jsonl_protocol_shape(void) {
 
 /* ------------------------------------------------------------------ */
 
+/* ================================================================== */
+/* Phase 5: paged KV cache + continuous-batched scheduler              */
+/* ================================================================== */
+
+#include "sched/sched_internal.h"
+
+/* ------------------------------------------------------------------ */
+/* (a) Paged KV cache: alloc + reuse + LRU eviction under pressure     */
+/* ------------------------------------------------------------------ */
+
+static void test_paged_kv_alloc_reuse_lru(void) {
+    eosi_paged_kv_t *pool = NULL;
+    eosi_kv_pagetable_t a, b;
+    uint32_t p0, p1, p2, p3;
+    eos_status_t s;
+
+    /* Pool of 2 pages, 4 positions each. */
+    s = eosi_paged_kv_create(2, 4, &pool);
+    CHECK(s == EOS_OK && pool != NULL, "paged_kv create 2 pages x 4 pos");
+    if (pool == NULL) return;
+    CHECK(eosi_paged_kv_n_pages(pool) == 2, "paged_kv reports 2 pages");
+    CHECK(eosi_paged_kv_page_size(pool) == 4, "paged_kv reports page size 4");
+    CHECK(eosi_paged_kv_n_free(pool) == 2, "paged_kv starts fully free");
+
+    s = eosi_kv_pagetable_open(pool, 16, &a);  /* up to 4 logical pages */
+    CHECK(s == EOS_OK, "pagetable A opens");
+    s = eosi_kv_pagetable_open(pool, 16, &b);
+    CHECK(s == EOS_OK, "pagetable B opens");
+
+    /* Session A touches positions 0 and 3 -> same logical page 0 ->
+     * same physical page (reuse within a page, no new allocation). */
+    s = eosi_kv_pagetable_touch(&a, 0, &p0);
+    CHECK(s == EOS_OK, "A touch pos 0 allocates");
+    s = eosi_kv_pagetable_touch(&a, 3, &p1);
+    CHECK(s == EOS_OK && p1 == p0, "A touch pos 3 reuses same page (0..3)");
+    CHECK(eosi_paged_kv_n_free(pool) == 1, "one page now in use");
+
+    /* A touches pos 4 -> logical page 1 -> the second (last free) page. */
+    s = eosi_kv_pagetable_touch(&a, 4, &p2);
+    CHECK(s == EOS_OK && p2 != p0, "A touch pos 4 takes the 2nd page");
+    CHECK(eosi_paged_kv_n_free(pool) == 0, "pool now exhausted");
+
+    /* Pool is full and both pages belong to A. B now needs a page;
+     * acquire must LRU-evict A's least-recently-used page. A touched
+     * page p0 (pos 0,3) before p2 (pos 4), and p0 again never after
+     * p2 — wait: order was p0, p0, p2, so p0's last stamp < p2's.
+     * The LRU victim is p0. */
+    s = eosi_kv_pagetable_touch(&b, 0, &p3);
+    CHECK(s == EOS_OK, "B touch under pressure succeeds via eviction");
+    CHECK(p3 == p0, "B reclaims A's LRU page (p0)");
+    CHECK(eosi_paged_kv_page_owner(pool, p3) == b.session_id,
+          "evicted page now owned by B");
+
+    /* A's logical page 0 must now be unbacked (lookup returns INVALID),
+     * while A's page 1 (pos 4) is still resident. */
+    CHECK(eosi_kv_pagetable_lookup(&a, 0) == EOSI_KV_PAGE_INVALID,
+          "A's evicted logical page is no longer resident");
+    CHECK(eosi_kv_pagetable_lookup(&a, 4) == p2,
+          "A's other page survived eviction");
+
+    /* Re-touching A's evicted position evicts B's page in turn
+     * (round-trip eviction keeps the pool bounded). */
+    s = eosi_kv_pagetable_touch(&a, 0, &p0);
+    CHECK(s == EOS_OK, "A re-touch after eviction succeeds");
+    CHECK(eosi_paged_kv_n_free(pool) == 0, "pool stays exhausted, not leaked");
+
+    eosi_kv_pagetable_close(&a);
+    eosi_kv_pagetable_close(&b);
+    CHECK(eosi_paged_kv_n_free(pool) == 2, "closing all tables frees all pages");
+
+    eosi_paged_kv_destroy(pool);
+    CHECK(1, "paged_kv destroy completes");
+}
+
+/* ------------------------------------------------------------------ */
+/* Synthetic in-test transformer model (tiny, all-F32)                 */
+/* ------------------------------------------------------------------ */
+
+/*
+ * A 1-layer Llama-class model with deterministic weights. Small enough
+ * to run many steps cheaply; dense F32 so the decode path is exact.
+ * Shapes (GGUF convention: tensor->dims[0]=in/embd, dims[1]=out/vocab):
+ *   n_embd=8, n_head=2, n_kv_head=2, head_dim=4, n_ff=16, n_vocab=16.
+ */
+#define SM_EMBD    8u
+#define SM_HEAD    2u
+#define SM_KVHEAD  2u
+#define SM_HEADDIM 4u
+#define SM_FF      16u
+#define SM_VOCAB   16u
+#define SM_LAYERS  1u
+#define SM_CTX     64u
+
+typedef struct {
+    eos_tensor_t tok_embd;      /* [embd, vocab] */
+    eos_tensor_t out_norm;      /* [embd] */
+    eos_tensor_t attn_norm;     /* [embd] */
+    eos_tensor_t attn_q;        /* [embd, embd] */
+    eos_tensor_t attn_k;        /* [embd, kv*hd] */
+    eos_tensor_t attn_v;        /* [embd, kv*hd] */
+    eos_tensor_t attn_o;        /* [embd, embd] */
+    eos_tensor_t ffn_norm;      /* [embd] */
+    eos_tensor_t ffn_gate;      /* [embd, ff] */
+    eos_tensor_t ffn_up;        /* [embd, ff] */
+    eos_tensor_t ffn_down;      /* [ff, embd] */
+
+    float tok_embd_d[SM_VOCAB * SM_EMBD];
+    float out_norm_d[SM_EMBD];
+    float attn_norm_d[SM_EMBD];
+    float attn_q_d[SM_EMBD * SM_EMBD];
+    float attn_k_d[SM_KVHEAD * SM_HEADDIM * SM_EMBD];
+    float attn_v_d[SM_KVHEAD * SM_HEADDIM * SM_EMBD];
+    float attn_o_d[SM_EMBD * SM_EMBD];
+    float ffn_norm_d[SM_EMBD];
+    float ffn_gate_d[SM_FF * SM_EMBD];
+    float ffn_up_d[SM_FF * SM_EMBD];
+    float ffn_down_d[SM_EMBD * SM_FF];
+} smodel_t;
+
+static uint32_t sm_rng = 0xC0FFEEu;
+static float sm_rand(void) {
+    sm_rng ^= sm_rng << 13; sm_rng ^= sm_rng >> 17; sm_rng ^= sm_rng << 5;
+    return ((float)(sm_rng & 0xFFFFu) / 32768.0f) - 1.0f;   /* [-1,1) */
+}
+
+static void sm_fill(float *d, size_t n, float scale) {
+    size_t i;
+    for (i = 0; i < n; ++i) d[i] = sm_rand() * scale;
+}
+
+static void sm_set_tensor(eos_tensor_t *t, const char *name,
+                          uint32_t d0, uint32_t d1, const float *data,
+                          size_t nelem) {
+    memset(t, 0, sizeof(*t));
+    t->name  = name;
+    t->dtype = EOS_DT_F32;
+    t->rank  = (d1 > 0) ? 2u : 1u;
+    t->dims[0] = d0;
+    t->dims[1] = d1;
+    t->data   = data;
+    t->data_bytes = nelem * sizeof(float);
+}
+
+static void smodel_init(smodel_t *m) {
+    uint32_t v, e;
+    mock_init();          /* populate the bpe tokenizer vocab/merges */
+    sm_rng = 0xC0FFEEu;   /* deterministic */
+    /* Distinct, well-separated token embeddings so the tied output
+     * projection (logits[v] = <xn, embd[v]>) resolves to different
+     * argmax tokens as the hidden state rotates with position. */
+    for (v = 0; v < SM_VOCAB; ++v) {
+        for (e = 0; e < SM_EMBD; ++e) {
+            float phase = (float)((v + 1) * (e + 1));
+            m->tok_embd_d[v * SM_EMBD + e] = sinf(phase) + 0.1f * sm_rand();
+        }
+    }
+    /* Larger weight scales => position-sensitive dynamics (not a fixed
+     * point), so the two warmup trajectories genuinely diverge. */
+    sm_fill(m->attn_q_d,   SM_EMBD * SM_EMBD, 1.0f);
+    sm_fill(m->attn_k_d,   SM_KVHEAD * SM_HEADDIM * SM_EMBD, 1.0f);
+    sm_fill(m->attn_v_d,   SM_KVHEAD * SM_HEADDIM * SM_EMBD, 1.0f);
+    sm_fill(m->attn_o_d,   SM_EMBD * SM_EMBD, 1.0f);
+    sm_fill(m->ffn_gate_d, SM_FF * SM_EMBD, 1.0f);
+    sm_fill(m->ffn_up_d,   SM_FF * SM_EMBD, 1.0f);
+    sm_fill(m->ffn_down_d, SM_EMBD * SM_FF, 1.0f);
+    { size_t i; for (i = 0; i < SM_EMBD; ++i) {
+        m->out_norm_d[i] = 1.0f; m->attn_norm_d[i] = 1.0f; m->ffn_norm_d[i] = 1.0f; } }
+
+    sm_set_tensor(&m->tok_embd,  "token_embd.weight",   SM_EMBD, SM_VOCAB,
+                  m->tok_embd_d, SM_VOCAB * SM_EMBD);
+    sm_set_tensor(&m->out_norm,  "output_norm.weight",  SM_EMBD, 0,
+                  m->out_norm_d, SM_EMBD);
+    sm_set_tensor(&m->attn_norm, "blk.0.attn_norm.weight", SM_EMBD, 0,
+                  m->attn_norm_d, SM_EMBD);
+    sm_set_tensor(&m->attn_q, "blk.0.attn_q.weight", SM_EMBD, SM_EMBD,
+                  m->attn_q_d, SM_EMBD * SM_EMBD);
+    sm_set_tensor(&m->attn_k, "blk.0.attn_k.weight", SM_EMBD, SM_KVHEAD*SM_HEADDIM,
+                  m->attn_k_d, SM_KVHEAD * SM_HEADDIM * SM_EMBD);
+    sm_set_tensor(&m->attn_v, "blk.0.attn_v.weight", SM_EMBD, SM_KVHEAD*SM_HEADDIM,
+                  m->attn_v_d, SM_KVHEAD * SM_HEADDIM * SM_EMBD);
+    sm_set_tensor(&m->attn_o, "blk.0.attn_output.weight", SM_EMBD, SM_EMBD,
+                  m->attn_o_d, SM_EMBD * SM_EMBD);
+    sm_set_tensor(&m->ffn_norm, "blk.0.ffn_norm.weight", SM_EMBD, 0,
+                  m->ffn_norm_d, SM_EMBD);
+    sm_set_tensor(&m->ffn_gate, "blk.0.ffn_gate.weight", SM_EMBD, SM_FF,
+                  m->ffn_gate_d, SM_FF * SM_EMBD);
+    sm_set_tensor(&m->ffn_up,   "blk.0.ffn_up.weight",   SM_EMBD, SM_FF,
+                  m->ffn_up_d, SM_FF * SM_EMBD);
+    sm_set_tensor(&m->ffn_down, "blk.0.ffn_down.weight", SM_FF, SM_EMBD,
+                  m->ffn_down_d, SM_EMBD * SM_FF);
+}
+
+static const eos_tensor_t *smodel_tbn(const void *impl, const char *name) {
+    const smodel_t *m = (const smodel_t *)impl;
+    if (strcmp(name, "token_embd.weight") == 0)        return &m->tok_embd;
+    if (strcmp(name, "output_norm.weight") == 0)       return &m->out_norm;
+    if (strcmp(name, "output.weight") == 0)            return NULL; /* tied */
+    if (strcmp(name, "blk.0.attn_norm.weight") == 0)   return &m->attn_norm;
+    if (strcmp(name, "blk.0.attn_q.weight") == 0)      return &m->attn_q;
+    if (strcmp(name, "blk.0.attn_k.weight") == 0)      return &m->attn_k;
+    if (strcmp(name, "blk.0.attn_v.weight") == 0)      return &m->attn_v;
+    if (strcmp(name, "blk.0.attn_output.weight") == 0) return &m->attn_o;
+    if (strcmp(name, "blk.0.ffn_norm.weight") == 0)    return &m->ffn_norm;
+    if (strcmp(name, "blk.0.ffn_gate.weight") == 0)    return &m->ffn_gate;
+    if (strcmp(name, "blk.0.ffn_up.weight") == 0)      return &m->ffn_up;
+    if (strcmp(name, "blk.0.ffn_down.weight") == 0)    return &m->ffn_down;
+    return NULL;
+}
+
+static eos_status_t smodel_u64(const void *impl, const char *key, uint64_t *out) {
+    if (strcmp(key, "llama.embedding_length") == 0)        { *out = SM_EMBD;   return EOS_OK; }
+    if (strcmp(key, "llama.block_count") == 0)             { *out = SM_LAYERS; return EOS_OK; }
+    if (strcmp(key, "llama.attention.head_count") == 0)    { *out = SM_HEAD;   return EOS_OK; }
+    if (strcmp(key, "llama.attention.head_count_kv") == 0) { *out = SM_KVHEAD; return EOS_OK; }
+    if (strcmp(key, "llama.feed_forward_length") == 0)     { *out = SM_FF;     return EOS_OK; }
+    if (strcmp(key, "llama.context_length") == 0)          { *out = SM_CTX;    return EOS_OK; }
+    return mock_meta_u64(impl, key, out);   /* tokenizer.ggml.* keys */
+}
+static eos_status_t smodel_f32(const void *impl, const char *key, float *out) {
+    (void)impl; (void)key; (void)out; return EOS_E_NOT_FOUND;
+}
+static const char *smodel_str(const void *impl, const char *key) {
+    if (strcmp(key, "general.architecture") == 0) return "llama";
+    return mock_meta_str(impl, key);
+}
+static size_t smodel_num(const void *impl) { (void)impl; return 11; }
+static const eos_tensor_t *smodel_tensor(const void *impl, size_t i) {
+    (void)impl; (void)i; return NULL;
+}
+/* Delegate tokenizer vocab/merges to the bpe mock so a session can open
+ * its tokenizer; the tokenizer vocab is independent of the model's
+ * SM_VOCAB and is never exercised by the equivalence test. */
+static eos_status_t smodel_arr_str(const void *impl, const char *key,
+                                   const char **o, size_t *n) {
+    return mock_meta_arr_str(impl, key, o, n);
+}
+static eos_status_t smodel_arr_u32(const void *impl, const char *key,
+                                   uint32_t *o, size_t *n) {
+    return mock_meta_arr_u32(impl, key, o, n);
+}
+static void smodel_close(void *impl) { (void)impl; }
+
+static const eosi_model_ops_t k_smodel_ops = {
+    smodel_close, smodel_num, smodel_tensor, smodel_tbn,
+    smodel_str, smodel_u64, smodel_f32, smodel_arr_str, smodel_arr_u32
+};
+
+/* ------------------------------------------------------------------ */
+/* (b) EQUIVALENCE: batched scheduler == sequential greedy             */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Drive one session `n` steps and record the tokens. A non-NULL
+ * `prompt` is fed first (so different prompts give different KV
+ * histories and genuinely distinct trajectories); otherwise the
+ * scheduler's seed token stays 0. The session opens fresh with the
+ * named scheduler, so greedy and batched are compared on identical
+ * inputs.
+ */
+static int run_session(smodel_t *sm, const char *sched,
+                       const char *prompt, uint32_t *out, uint32_t n) {
+    eos_model_t          model;
+    eos_session_t       *s = NULL;
+    eos_session_params_t p;
+    uint32_t i, tok;
+    eos_status_t st;
+
+    model.ops  = &k_smodel_ops;
+    model.impl = sm;
+    memset(&p, 0, sizeof(p));
+    p.max_context = SM_CTX;
+    p.scheduler   = sched;
+
+    st = eos_session_open(&model, &p, &s);
+    if (st != EOS_OK || s == NULL) return 0;
+    if (prompt != NULL) {
+        st = eos_session_feed(s, EOS_MODALITY_TEXT, prompt, strlen(prompt));
+        if (st != EOS_OK) { eos_session_close(s); return 0; }
+    }
+    for (i = 0; i < n; ++i) {
+        st = eos_session_step(s, &tok);
+        if (st != EOS_OK) { eos_session_close(s); return 0; }
+        out[i] = tok;
+    }
+    eos_session_close(s);
+    return 1;
+}
+
+/* Like run_session but takes `warmup` discarded steps instead of a
+ * prompt, so two sessions can be driven down different KV histories
+ * without needing in-range prompt tokens. */
+static int run_session2(smodel_t *sm, const char *sched,
+                        uint32_t warmup, uint32_t *out, uint32_t n) {
+    eos_model_t          model;
+    eos_session_t       *s = NULL;
+    eos_session_params_t p;
+    uint32_t i, tok;
+    eos_status_t st;
+
+    model.ops  = &k_smodel_ops;
+    model.impl = sm;
+    memset(&p, 0, sizeof(p));
+    p.max_context = SM_CTX;
+    p.scheduler   = sched;
+
+    st = eos_session_open(&model, &p, &s);
+    if (st != EOS_OK || s == NULL) return 0;
+    for (i = 0; i < warmup; ++i) {
+        st = eos_session_step(s, &tok);
+        if (st != EOS_OK) { eos_session_close(s); return 0; }
+    }
+    for (i = 0; i < n; ++i) {
+        st = eos_session_step(s, &tok);
+        if (st != EOS_OK) { eos_session_close(s); return 0; }
+        out[i] = tok;
+    }
+    eos_session_close(s);
+    return 1;
+}
+
+static void test_batched_equivalence(void) {
+    static smodel_t sm;    /* static: large, keep off the stack */
+    uint32_t g1[12], g2[12], b1[12], b2[12];
+    int ok;
+    uint32_t i;
+
+    smodel_init(&sm);
+
+    /* Session 1 and session 2 are primed with different warmup lengths
+     * (passed via the integer re-encoded in the prompt pointer trick is
+     * avoided; instead run_session takes warmup through a prompt of
+     * NULL and we distinguish below). We open both sessions and drive
+     * them with distinct step counts so their KV histories differ. */
+    ok = run_session(&sm, "greedy",  NULL, g1, 12);
+    CHECK(ok, "greedy session 1 ran");
+    ok = run_session2(&sm, "greedy", 5, g2, 12);
+    CHECK(ok, "greedy session 2 ran");
+
+    ok = run_session(&sm, "batched",  NULL, b1, 12);
+    CHECK(ok, "batched session 1 ran");
+    ok = run_session2(&sm, "batched", 5, b2, 12);
+    CHECK(ok, "batched session 2 ran");
+
+    /* Token-for-token equivalence: batching is a throughput
+     * optimization, never a different result. */
+    {
+        int eq1 = 1, eq2 = 1;
+        for (i = 0; i < 12; ++i) {
+            if (b1[i] != g1[i]) eq1 = 0;
+            if (b2[i] != g2[i]) eq2 = 0;
+        }
+        if (!eq1) {
+            fprintf(stderr, "session1 greedy vs batched diverged:\n");
+            for (i = 0; i < 12; ++i)
+                fprintf(stderr, "  [%u] g=%u b=%u\n", i, g1[i], b1[i]);
+        }
+        CHECK(eq1, "batched session 1 == greedy session 1 (token-for-token)");
+        CHECK(eq2, "batched session 2 == greedy session 2 (token-for-token)");
+    }
+    /* The two trajectories must actually differ, or the test is vacuous. */
+    {
+        int differ = 0;
+        for (i = 0; i < 12; ++i) if (g1[i] != g2[i]) differ = 1;
+        CHECK(differ, "the two sessions follow different trajectories");
+    }
+
+    /* Interleaved batched stepping: open two batched sessions at once
+     * and step them round-robin, proving the shared pool does not let
+     * one session corrupt another's KV. Both start at seed 0, so both
+     * must reproduce greedy session 1 token-for-token. */
+    {
+        eos_model_t          model;
+        eos_session_t       *sa = NULL, *sb = NULL;
+        eos_session_params_t p;
+        uint32_t ta, tb, step;
+        eos_status_t st;
+        int eqa = 1, eqb = 1;
+
+        model.ops = &k_smodel_ops; model.impl = &sm;
+        memset(&p, 0, sizeof(p)); p.max_context = SM_CTX; p.scheduler = "batched";
+        st = eos_session_open(&model, &p, &sa);
+        CHECK(st == EOS_OK && sa != NULL, "interleaved: batched session A opened");
+        st = eos_session_open(&model, &p, &sb);
+        CHECK(st == EOS_OK && sb != NULL, "interleaved: batched session B opened");
+        if (sa && sb) {
+            for (step = 0; step < 12; ++step) {
+                st = eos_session_step(sa, &ta);
+                if (st != EOS_OK) { eqa = 0; break; }
+                st = eos_session_step(sb, &tb);
+                if (st != EOS_OK) { eqb = 0; break; }
+                if (ta != g1[step]) eqa = 0;
+                if (tb != g1[step]) eqb = 0;
+            }
+            CHECK(eqa, "interleaved batched A matches sequential output");
+            CHECK(eqb, "interleaved batched B matches sequential output");
+        }
+        eos_session_close(sa);
+        eos_session_close(sb);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* (c) caps / registry: batched compiled in and registered             */
+/* ------------------------------------------------------------------ */
+
+static void test_batched_caps_registry(void) {
+    eos_caps_t caps;
+    eosi_registry_t *r = eosi_registry();
+    size_t i;
+    int found = 0;
+
+    CHECK_OK(eos_caps(&caps), "eos_caps OK");
+    CHECK(caps.have_s_batched == 1, "caps reports batched scheduler compiled in");
+
+    for (i = 0; i < r->n_schedulers; ++i) {
+        if (r->schedulers[i]->name &&
+            strcmp(r->schedulers[i]->name, "batched") == 0) found = 1;
+    }
+    CHECK(found, "batched scheduler is registered in the registry");
+
+    /* paged KV init reports available. */
+    CHECK(eosi_paged_kv_init() == EOS_OK, "paged_kv_init returns OK (available)");
+}
+
 int main(void) {
     fprintf(stdout, "eosllm Phase 0/1/2 unit tests — version %s, ABI %d\n",
             eos_version_string(), eos_abi_version());
@@ -1678,6 +2102,9 @@ int main(void) {
     test_backend_available();
     test_gguf_synthetic_roundtrip();
     test_jsonl_protocol_shape();
+    test_paged_kv_alloc_reuse_lru();
+    test_batched_caps_registry();
+    test_batched_equivalence();
 #if EOSLLM_HAVE_KERNEL_AVX2
     test_avx2_q4_k_parity();
     test_avx2_q4_k_int8_parity();
