@@ -127,7 +127,7 @@ host build.
 | `EOSLLM_HAVE_MODALITY_VISION`   | OFF     | ViT / SigLIP encoder.                             |
 | `EOSLLM_HAVE_MODALITY_AUDIO`    | OFF     | Whisper-style audio encoder.                      |
 | `EOSLLM_HAVE_TOKENIZER_BPE`     | ON      | Byte-level BPE.                                   |
-| `EOSLLM_HAVE_TOKENIZER_SPM`     | OFF     | SentencePiece-compatible tokenizer.               |
+| `EOSLLM_HAVE_TOKENIZER_SPM`     | ON      | SentencePiece unigram tokenizer (see `docs/tokenizer_spm.md`). |
 | `EOSLLM_HAVE_FORMAT_EOSM`       | ON      | Native `.eosm` file format reader/writer.         |
 | `EOSLLM_HAVE_FORMAT_GGUF`       | ON      | Read-only GGUF for bring-up.                      |
 | `EOSLLM_HAVE_SCHED_GREEDY`      | ON      | Single-stream greedy scheduler.                   |

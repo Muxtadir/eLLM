@@ -82,6 +82,9 @@ static void test_version_and_caps(void) {
     CHECK(caps.have_q_q1_58  == 1,           "q1_58 quant is compiled in");
     CHECK(caps.have_f_gguf   == 1,           "gguf format reader compiled in");
     CHECK(caps.have_t_bpe    == 1,           "bpe tokenizer compiled in");
+#if EOSLLM_HAVE_TOKENIZER_SPM
+    CHECK(caps.have_t_spm    == 1,           "spm tokenizer compiled in");
+#endif
     CHECK(caps.have_m_text   == 1,           "text modality compiled in");
     CHECK(caps.have_s_greedy == 1,           "greedy scheduler compiled in");
 
@@ -598,6 +601,238 @@ static void test_bpe_synthetic(void) {
     vt->close(state);
     CHECK(1, "bpe close completed");
 }
+
+/* ------------------------------------------------------------------ */
+/* SPM (unigram) tokenizer: synthetic in-memory model + round-trips    */
+/* ------------------------------------------------------------------ */
+
+#if EOSLLM_HAVE_TOKENIZER_SPM
+
+/*
+ * A small hand-built unigram vocab. The space marker U+2581 ("▁",
+ * E2 96 81) prefixes word-initial pieces, following SentencePiece.
+ *
+ *   id 0  "<unk>"   type UNKNOWN  score  0
+ *   id 1  "<s>"     type CONTROL  score  0
+ *   id 2  "</s>"    type CONTROL  score  0
+ *   id 3  "▁"       type NORMAL   score -3   (lone space marker)
+ *   id 4  "▁he"     type NORMAL   score -1
+ *   id 5  "llo"     type NORMAL   score -1
+ *   id 6  "▁hell"   type NORMAL   score -4
+ *   id 7  "o"       type NORMAL   score -5
+ *   id 8  "▁world"  type NORMAL   score -1
+ *   id 9  "▁"       -- (reuse id 3)
+ *   id 9  "h"       type NORMAL   score -6
+ *   id 10 "e"       type NORMAL   score -6
+ *   id 11 "l"       type NORMAL   score -6
+ *   id 12 "<0x20>"  type BYTE     score  0   (byte-fallback for space)
+ *   id 13 "<0x21>"  type BYTE     score  0   (byte-fallback for '!')
+ *
+ * Best path for "▁hello": "▁he"(-1) + "llo"(-1) = -2 beats
+ * "▁hell"(-4)+"o"(-5) = -9 and the single-char path, so encode yields
+ * [4, 5].
+ */
+#define SPM_VOCAB_N 14
+
+static const char *g_spm_vocab[SPM_VOCAB_N];
+static uint32_t     g_spm_type[SPM_VOCAB_N];
+static uint32_t     g_spm_score_bits[SPM_VOCAB_N];   /* IEEE-754 bits */
+static int          g_spm_inited = 0;
+
+static uint32_t f32_bits(float f) {
+    uint32_t u;
+    memcpy(&u, &f, sizeof(u));
+    return u;
+}
+
+static void spm_mock_init(void) {
+    if (g_spm_inited) return;
+    g_spm_vocab[0]  = "<unk>";  g_spm_type[0]  = 2; g_spm_score_bits[0]  = f32_bits(0.0f);
+    g_spm_vocab[1]  = "<s>";    g_spm_type[1]  = 3; g_spm_score_bits[1]  = f32_bits(0.0f);
+    g_spm_vocab[2]  = "</s>";   g_spm_type[2]  = 3; g_spm_score_bits[2]  = f32_bits(0.0f);
+    g_spm_vocab[3]  = "\xE2\x96\x81";       g_spm_type[3]  = 1; g_spm_score_bits[3]  = f32_bits(-3.0f);
+    g_spm_vocab[4]  = "\xE2\x96\x81he";     g_spm_type[4]  = 1; g_spm_score_bits[4]  = f32_bits(-1.0f);
+    g_spm_vocab[5]  = "llo";                g_spm_type[5]  = 1; g_spm_score_bits[5]  = f32_bits(-1.0f);
+    g_spm_vocab[6]  = "\xE2\x96\x81hell";   g_spm_type[6]  = 1; g_spm_score_bits[6]  = f32_bits(-4.0f);
+    g_spm_vocab[7]  = "o";                  g_spm_type[7]  = 1; g_spm_score_bits[7]  = f32_bits(-5.0f);
+    g_spm_vocab[8]  = "\xE2\x96\x81world";  g_spm_type[8]  = 1; g_spm_score_bits[8]  = f32_bits(-1.0f);
+    g_spm_vocab[9]  = "h";                  g_spm_type[9]  = 1; g_spm_score_bits[9]  = f32_bits(-6.0f);
+    g_spm_vocab[10] = "e";                  g_spm_type[10] = 1; g_spm_score_bits[10] = f32_bits(-6.0f);
+    g_spm_vocab[11] = "l";                  g_spm_type[11] = 1; g_spm_score_bits[11] = f32_bits(-6.0f);
+    g_spm_vocab[12] = "<0x20>";             g_spm_type[12] = 6; g_spm_score_bits[12] = f32_bits(0.0f);
+    g_spm_vocab[13] = "<0x21>";             g_spm_type[13] = 6; g_spm_score_bits[13] = f32_bits(0.0f);
+    g_spm_inited = 1;
+}
+
+static eos_status_t spm_mock_meta_arr_str(const void *impl, const char *key,
+                                          const char **out, size_t *io_n) {
+    (void)impl;
+    if (strcmp(key, "tokenizer.ggml.tokens") == 0) {
+        size_t i, cap;
+        if (out != NULL) {
+            cap = (*io_n < SPM_VOCAB_N) ? *io_n : SPM_VOCAB_N;
+            for (i = 0; i < cap; ++i) out[i] = g_spm_vocab[i];
+        }
+        *io_n = SPM_VOCAB_N;
+        return EOS_OK;
+    }
+    return EOS_E_NOT_FOUND;
+}
+
+static eos_status_t spm_mock_meta_arr_u32(const void *impl, const char *key,
+                                          uint32_t *out, size_t *io_n) {
+    (void)impl;
+    if (strcmp(key, "tokenizer.ggml.token_type") == 0) {
+        size_t i, cap;
+        if (out != NULL) {
+            cap = (*io_n < SPM_VOCAB_N) ? *io_n : SPM_VOCAB_N;
+            for (i = 0; i < cap; ++i) out[i] = g_spm_type[i];
+        }
+        *io_n = SPM_VOCAB_N;
+        return EOS_OK;
+    }
+    if (strcmp(key, "tokenizer.ggml.scores") == 0) {
+        size_t i, cap;
+        if (out != NULL) {
+            cap = (*io_n < SPM_VOCAB_N) ? *io_n : SPM_VOCAB_N;
+            for (i = 0; i < cap; ++i) out[i] = g_spm_score_bits[i];
+        }
+        *io_n = SPM_VOCAB_N;
+        return EOS_OK;
+    }
+    return EOS_E_NOT_FOUND;
+}
+
+static eos_status_t spm_mock_meta_u64(const void *impl, const char *key,
+                                      uint64_t *out) {
+    (void)impl;
+    if (strcmp(key, "tokenizer.ggml.unknown_token_id") == 0) { *out = 0; return EOS_OK; }
+    if (strcmp(key, "tokenizer.ggml.bos_token_id") == 0)     { *out = 1; return EOS_OK; }
+    if (strcmp(key, "tokenizer.ggml.eos_token_id") == 0)     { *out = 2; return EOS_OK; }
+    return EOS_E_NOT_FOUND;
+}
+
+static const char *spm_mock_meta_str(const void *impl, const char *key) {
+    (void)impl;
+    if (strcmp(key, "tokenizer.ggml.model") == 0) return "spm";
+    return NULL;
+}
+
+static eos_status_t spm_mock_meta_f32(const void *impl, const char *k, float *o) {
+    (void)impl; (void)k; (void)o; return EOS_E_NOT_FOUND;
+}
+
+static const eosi_model_ops_t k_spm_mock_ops = {
+    mock_close, mock_num_tensors, mock_tensor, mock_tensor_by_name,
+    spm_mock_meta_str, spm_mock_meta_u64, spm_mock_meta_f32,
+    spm_mock_meta_arr_str, spm_mock_meta_arr_u32
+};
+
+static const eos_tokenizer_vt_t *find_spm_vt(void) {
+    eosi_registry_t *r = eosi_registry();
+    size_t i;
+    for (i = 0; i < r->n_tokenizers; ++i) {
+        if (strcmp(r->tokenizers[i]->name, "spm") == 0) return r->tokenizers[i];
+    }
+    return NULL;
+}
+
+static void test_spm_synthetic(void) {
+    const eos_tokenizer_vt_t *vt;
+    eos_model_t  model;
+    void        *state = NULL;
+    uint32_t     ids[64];
+    char         buf[64];
+    size_t       n;
+    eos_status_t s;
+
+    spm_mock_init();
+    model.ops  = &k_spm_mock_ops;
+    model.impl = NULL;
+
+    vt = find_spm_vt();
+    CHECK(vt != NULL, "spm tokenizer vt registered");
+    if (vt == NULL) return;
+
+    s = vt->open(&model, 0, &state);
+    CHECK(s == EOS_OK, "spm open succeeds on mock model");
+    if (s != EOS_OK) return;
+
+    /* 1. Fixed-input known-ids: "▁hello" -> best path ["▁he","llo"] = [4,5]. */
+    n = sizeof(ids) / sizeof(ids[0]);
+    s = vt->encode(state, "\xE2\x96\x81hello", 8, ids, &n);
+    CHECK(s == EOS_OK && n == 2 && ids[0] == 4 && ids[1] == 5,
+          "spm encode '\u2581hello' -> best path [4,5]");
+
+    /* 2. "▁world" is a single piece -> [8]. */
+    n = sizeof(ids) / sizeof(ids[0]);
+    s = vt->encode(state, "\xE2\x96\x81world", 8, ids, &n);
+    CHECK(s == EOS_OK && n == 1 && ids[0] == 8,
+          "spm encode '\u2581world' -> [8]");
+
+    /* 3. decode->encode round-trip for ids [4,5,8]
+     *    ("▁he"+"llo"+"▁world" = "▁hello▁world"), and the inverse. */
+    {
+        uint32_t rids[3] = { 4, 5, 8 };
+        size_t   blen = sizeof(buf);
+        uint32_t eids[64];
+        size_t   en = sizeof(eids) / sizeof(eids[0]);
+        s = vt->decode(state, rids, 3, buf, &blen);
+        /* U+2581 markers decode to spaces: " hello world". */
+        CHECK(s == EOS_OK && blen == 12 && memcmp(buf, " hello world", 12) == 0,
+              "spm decode [4,5,8] -> ' hello world' (U+2581 -> space)");
+        /* Re-encode the ORIGINAL marker form and confirm ids come back. */
+        s = vt->encode(state, "\xE2\x96\x81hello\xE2\x96\x81world", 16, eids, &en);
+        CHECK(s == EOS_OK && en == 3 && eids[0] == 4 && eids[1] == 5 && eids[2] == 8,
+              "spm encode(decode-marker-form) round-trips to [4,5,8]");
+    }
+
+    /* 4. U+2581 space handling: a lone marker decodes to a single space. */
+    {
+        uint32_t sids[1] = { 3 };
+        size_t   blen = sizeof(buf);
+        s = vt->decode(state, sids, 1, buf, &blen);
+        CHECK(s == EOS_OK && blen == 1 && buf[0] == ' ',
+              "spm decode lone U+2581 -> single space");
+    }
+
+    /* 5. Byte-fallback: '!' (0x21) is not in any multi-byte piece, so the
+     *    Viterbi path must fall back to the <0x21> byte piece (id 13). */
+    {
+        n = sizeof(ids) / sizeof(ids[0]);
+        s = vt->encode(state, "!", 1, ids, &n);
+        CHECK(s == EOS_OK && n == 1 && ids[0] == 13,
+              "spm encode '!' -> byte-fallback <0x21> (id 13)");
+        /* And that byte piece decodes back to the raw byte. */
+        {
+            uint32_t bids[1] = { 13 };
+            size_t   blen = sizeof(buf);
+            s = vt->decode(state, bids, 1, buf, &blen);
+            CHECK(s == EOS_OK && blen == 1 && buf[0] == '!',
+                  "spm decode <0x21> byte piece -> '!'");
+        }
+    }
+
+    /* 6. Special/control token is matched greedily and emitted as its id. */
+    {
+        n = sizeof(ids) / sizeof(ids[0]);
+        s = vt->encode(state, "<s>\xE2\x96\x81world", 11, ids, &n);
+        CHECK(s == EOS_OK && n == 2 && ids[0] == 1 && ids[1] == 8,
+              "spm encode '<s>\u2581world' -> [<s>, \u2581world]");
+    }
+
+    /* 7. Query-size mode: out_ids=NULL, *io_len=0 returns the count. */
+    {
+        size_t want = 0;
+        s = vt->encode(state, "\xE2\x96\x81hello", 8, NULL, &want);
+        CHECK(s == EOS_OK && want == 2, "spm encode query-size mode reports 2");
+    }
+
+    vt->close(state);
+    CHECK(1, "spm close completed");
+}
+
+#endif /* EOSLLM_HAVE_TOKENIZER_SPM */
 
 /* ------------------------------------------------------------------ */
 /* Registry freeze contract                                            */
@@ -1668,6 +1903,9 @@ int main(void) {
     test_silu_gelu_rope();
     test_model_open_no_file();
     test_bpe_synthetic();
+#if EOSLLM_HAVE_TOKENIZER_SPM
+    test_spm_synthetic();
+#endif
     test_registry_frozen();
     test_matmul_q8_0_random_stress();
     test_matmul_q4_k_all_subblocks();

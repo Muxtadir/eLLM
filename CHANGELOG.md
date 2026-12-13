@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- SentencePiece **unigram** tokenizer (`src/tokenizer/spm.c`), replacing the Phase-1 stub. Loads a vocab plus per-token scores, encodes text with best-path (Viterbi) segmentation, and decodes ids back to text with U+2581 (`▁`) space-marker handling and `<0xNN>` byte-fallback. `EOSLLM_HAVE_TOKENIZER_SPM` now defaults ON, so `eos_caps().have_t_spm` and `eosllm-cli --caps` (`"tokenizers": { "spm": 1 }`) report it as usable, not just compiled-in. `eos_session_open()` routes to it when `tokenizer.ggml.model` is `spm` / `unigram` / `llama`, falling back to byte-level BPE otherwise. Scores are carried as `tokenizer.ggml.scores`, a `u32[]` of IEEE-754 bit patterns (no new ABI accessor, no format-reader change); schema and design in `docs/tokenizer_spm.md`. Additive to the ABI. New deterministic unit tests (`test_spm_synthetic`): known-ids, round-trips, U+2581 spaces, byte-fallback, special tokens. Unit checks 181 → 194.
+
 ### Fixed
 
 - `eosllm-cli` refuses a `--n`, `--max-tokens` or `--ctx` value that is not a whole number >= 0 and exits 2, as `docs/cli.md` documents for bad arguments. The values went through `atoi()`, so `--n abc` and `--n -1` produced no tokens and exited 0, `--n 1e3` produced one token, and `--ctx 1k` ran with a 1-token context and failed after the first token.

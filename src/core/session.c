@@ -150,8 +150,24 @@ eos_status_t eos_session_open(eos_model_t                *model,
                            "(check general.architecture metadata)");
             eos_session_close(s); return rc;
         }
-        /* Tokenizer (BPE only in Phase 1). */
-        s->tok_vt = find_tokenizer("bpe");
+        /*
+         * Tokenizer selection. `tokenizer.ggml.model` names the
+         * tokenizer family the model was trained with: "spm" / "unigram"
+         * / "llama" route to the SentencePiece unigram tokenizer, any
+         * other value (or an absent key) routes to byte-level BPE. If
+         * the preferred tokenizer is not compiled in / not registered,
+         * fall back to BPE so a model still opens.
+         */
+        {
+            const char *tok_model =
+                eos_model_meta_str(model, "tokenizer.ggml.model");
+            int want_spm = tok_model != NULL
+                && (strcmp(tok_model, "spm") == 0
+                    || strcmp(tok_model, "unigram") == 0
+                    || strcmp(tok_model, "llama") == 0);
+            s->tok_vt = want_spm ? find_tokenizer("spm") : NULL;
+            if (s->tok_vt == NULL) s->tok_vt = find_tokenizer("bpe");
+        }
         if (s->tok_vt != NULL) {
             rc = s->tok_vt->open(model, 0, &s->tok_state);
             if (rc != EOS_OK) {

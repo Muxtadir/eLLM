@@ -60,7 +60,7 @@ EOSLLM_HAVE_MODALITY_AUDIO  ?= 0
 # Tokenizers
 # ---------------------------------------------------------------------
 EOSLLM_HAVE_TOKENIZER_BPE ?= 1
-EOSLLM_HAVE_TOKENIZER_SPM ?= 0
+EOSLLM_HAVE_TOKENIZER_SPM ?= 1
 
 # ---------------------------------------------------------------------
 # File formats
