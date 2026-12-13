@@ -41,6 +41,7 @@ typedef enum {
     GGML_F32  = 0,
     GGML_F16  = 1,
     GGML_Q8_0 = 8,
+    GGML_Q2_K = 10,
     GGML_Q4_K = 12
 } ggml_type_t;
 
@@ -150,6 +151,7 @@ static eos_dtype_t map_ggml_dtype(uint32_t t) {
         case GGML_F32:  return EOS_DT_F32;
         case GGML_F16:  return EOS_DT_F16;
         case GGML_Q8_0: return EOS_DT_Q8_0;
+        case GGML_Q2_K: return EOS_DT_Q2_K;
         case GGML_Q4_K: return EOS_DT_Q4_K;
     }
     return (eos_dtype_t)0xFFFF;     /* sentinel for unsupported */
@@ -171,6 +173,9 @@ static size_t tensor_bytes(eos_dtype_t dt, uint64_t n_elements) {
         case EOS_DT_Q4_K:
             if ((n_elements % 256u) != 0u) return 0;
             return (size_t)((n_elements / 256u) * 144u);
+        case EOS_DT_Q2_K:
+            if ((n_elements % 256u) != 0u) return 0;
+            return (size_t)((n_elements / 256u) * 84u);
         default:          return 0;
     }
 }

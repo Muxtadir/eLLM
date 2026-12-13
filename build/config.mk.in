@@ -44,7 +44,7 @@ EOSLLM_HAVE_KERNEL_WASM_SIMD ?= 0
 # ---------------------------------------------------------------------
 EOSLLM_HAVE_QUANT_Q8_0       ?= 1
 EOSLLM_HAVE_QUANT_Q4_K       ?= 1
-EOSLLM_HAVE_QUANT_Q2_K       ?= 0
+EOSLLM_HAVE_QUANT_Q2_K       ?= 1
 EOSLLM_HAVE_QUANT_Q1_58      ?= 1
 EOSLLM_HAVE_QUANT_MIXED      ?= 1
 EOSLLM_HAVE_QUANT_CALIBRATED ?= 1

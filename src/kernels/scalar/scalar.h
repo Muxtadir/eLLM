@@ -47,6 +47,16 @@ eos_status_t eosi_scalar_matmul_q4_k(const float *a, const void *b_q4,
                                      float *c,
                                      uint32_t m, uint32_t n, uint32_t k);
 
+/*
+ * Q2_K matmul against the GGUF-compatible q2_k super-block layout:
+ *   one super-block = 256 elements split into 16 sub-blocks of 16,
+ *   layout matches GGUF (see src/quant/q2_k.c). 84 bytes per 256.
+ *   K must be a multiple of 256.
+ */
+eos_status_t eosi_scalar_matmul_q2_k(const float *a, const void *b_q2,
+                                     float *c,
+                                     uint32_t m, uint32_t n, uint32_t k);
+
 /* y = x * rsqrt(mean(x^2) + eps) * w, applied row-by-row. */
 eos_status_t eosi_scalar_rmsnorm(const float *x, const float *w, float eps,
                                  float *y, uint32_t rows, uint32_t cols);
@@ -79,6 +89,9 @@ eos_status_t eosi_scalar_backend_register(void);
 
 #define EOSI_Q4_K_BLOCK_ELEMS 256
 #define EOSI_Q4_K_BLOCK_BYTES 144
+
+#define EOSI_Q2_K_BLOCK_ELEMS 256
+#define EOSI_Q2_K_BLOCK_BYTES 84
 
 #ifdef __cplusplus
 } /* extern "C" */

@@ -154,6 +154,9 @@ eos_status_t eosi_neon_matmul_q(const float *a, const void *b_q,
         case EOS_DT_Q8_0:
             /* No NEON q8_0 yet — scalar fallback. */
             return eosi_scalar_matmul_q8_0(a, b_q, c, m, n, k);
+        case EOS_DT_Q2_K:
+            /* No NEON q2_k yet — scalar reference oracle. */
+            return eosi_scalar_matmul_q2_k(a, b_q, c, m, n, k);
         default:
             return EOS_E_UNSUPPORTED;
     }

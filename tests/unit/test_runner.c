@@ -79,6 +79,7 @@ static void test_version_and_caps(void) {
     CHECK(caps.have_threads  == 0,           "threads default to OFF");
     CHECK(caps.have_q_q8_0   == 1,           "q8_0 quant is compiled in");
     CHECK(caps.have_q_q4_k   == 1,           "q4_k quant is compiled in");
+    CHECK(caps.have_q_q2_k   == 1,           "q2_k quant is compiled in");
     CHECK(caps.have_q_q1_58  == 1,           "q1_58 quant is compiled in");
     CHECK(caps.have_f_gguf   == 1,           "gguf format reader compiled in");
     CHECK(caps.have_t_bpe    == 1,           "bpe tokenizer compiled in");
@@ -331,6 +332,105 @@ static void test_q1_58_roundtrip(void) {
         }
     }
     CHECK(1, "q1_58 roundtrip produced ternary outputs");
+}
+
+static void test_q2_k_known_vector(void) {
+    /* Hand-built q2_k super-block: d=1, dmin=1. Sub-block 0 has scale
+     * nibble 1, min nibble 0; all other sub-blocks have scale=min=0.
+     * qs[l] = l%4 for l in 0..15 so sub-block 0 (elems 0..15, shift 0)
+     * dequants to exactly l%4; every other element is 0. */
+    uint8_t  block[84];
+    float    out[256];
+    int i;
+    eosi_f16_t d_h    = eosi_f32_to_f16(1.0f);
+    eosi_f16_t dmin_h = eosi_f32_to_f16(1.0f);
+    const eos_quant_vt_t *vt = eos_quant_find("q2_k");
+    CHECK(vt != NULL, "q2_k quant scheme registered");
+    if (vt == NULL) return;
+
+    memset(block, 0, sizeof(block));
+    block[0] = 0x01;                  /* scales[0]: scale=1, min=0 */
+    for (i = 0; i < 16; ++i) block[16 + i] = (uint8_t)(i % 4);  /* qs[0..15] */
+    memcpy(block + 80, &d_h,    2);
+    memcpy(block + 82, &dmin_h, 2);
+
+    CHECK_OK(vt->dequantize(block, out, 256), "q2_k known-vector dequant OK");
+    for (i = 0; i < 16; ++i) {
+        if (!approx_eq(out[i], (float)(i % 4), 1e-4f)) {
+            fprintf(stderr, "q2_k known[%d]: got %g want %g\n",
+                    i, out[i], (float)(i % 4));
+        }
+    }
+    CHECK(approx_eq(out[0],  0.0f, 1e-4f), "q2_k known-vector out[0] = 0");
+    CHECK(approx_eq(out[3],  3.0f, 1e-4f), "q2_k known-vector out[3] = 3");
+    CHECK(approx_eq(out[15], 3.0f, 1e-4f), "q2_k known-vector out[15] = 3");
+    CHECK(approx_eq(out[16], 0.0f, 1e-4f), "q2_k known-vector out[16] = 0 (sub 1 scale 0)");
+    CHECK(approx_eq(out[255],0.0f, 1e-4f), "q2_k known-vector out[255] = 0");
+}
+
+static void test_q2_k_roundtrip(void) {
+    /* Encode a 256-element vector, dequantize, and check the result
+     * stays within the documented q2_k tolerance of the input. 2-bit
+     * weights give 4 levels per 16-elem sub-block, so tolerance tracks
+     * the per-sub-block range. */
+    float src[256], out[256];
+    uint8_t blk[84];
+    int i;
+    float max_abs = 0.0f, max_err = 0.0f;
+    const eos_quant_vt_t *vt = eos_quant_find("q2_k");
+    CHECK(vt != NULL, "q2_k quant scheme registered");
+    if (vt == NULL) return;
+
+    for (i = 0; i < 256; ++i) {
+        /* A smooth-ish deterministic signal in [-1, 1]. */
+        src[i] = (float)((i * 7 % 29) - 14) / 14.0f;
+        {
+            float a = src[i] < 0 ? -src[i] : src[i];
+            if (a > max_abs) max_abs = a;
+        }
+    }
+    CHECK_OK(vt->quantize  (src, blk, 256), "q2_k quantize OK");
+    CHECK_OK(vt->dequantize(blk, out, 256), "q2_k dequantize OK");
+    for (i = 0; i < 256; ++i) {
+        float e = out[i] - src[i];
+        if (e < 0) e = -e;
+        if (e > max_err) max_err = e;
+    }
+    /* Documented tolerance: with 4 levels over each sub-block's range,
+     * worst-case reconstruction error is ~ (range/3)/2 per sub-block.
+     * For this signal (range <= 2) that bounds the error well under 0.5. */
+    if (max_err > 0.5f) {
+        fprintf(stderr, "q2_k roundtrip max_err=%g (max_abs=%g)\n",
+                max_err, max_abs);
+    }
+    CHECK(max_err <= 0.5f, "q2_k roundtrip within documented tolerance (<= 0.5)");
+}
+
+static void test_matmul_q2_k_oracle(void) {
+    /* q2_k matmul must equal matmul_f32 over the dequantized weights.
+     * Encode a weight row to q2_k, dequantize it to f32, and compare
+     * the two matmul paths bit-for-bit (within fp tolerance). */
+    enum { K = 256 };
+    float    w[K], b_f[K], a[K], cq[1], cf[1];
+    uint8_t  block[84];
+    int i;
+    const eos_quant_vt_t *vt = eos_quant_find("q2_k");
+    CHECK(vt != NULL, "q2_k quant scheme registered");
+    if (vt == NULL) return;
+
+    for (i = 0; i < K; ++i) {
+        w[i] = (float)((i * 3 % 17) - 8) / 8.0f;   /* weights in [-1, 1] */
+        a[i] = (float)((i % 5) - 2) * 0.25f;        /* activations */
+    }
+    CHECK_OK(vt->quantize  (w,     block, K), "q2_k quantize weights OK");
+    CHECK_OK(vt->dequantize(block, b_f,   K), "q2_k dequantize weights OK");
+
+    CHECK_OK(eosi_scalar_matmul_q2_k(a, block, cq, 1, 1, K), "matmul_q2_k OK");
+    CHECK_OK(eosi_scalar_matmul_f32 (a, b_f,   cf, 1, 1, K), "matmul_f32 oracle OK");
+    if (!approx_eq(cq[0], cf[0], 1e-3f)) {
+        fprintf(stderr, "q2_k matmul oracle: q=%g f32=%g\n", cq[0], cf[0]);
+    }
+    CHECK(approx_eq(cq[0], cf[0], 1e-3f), "q2_k matmul == dequant+matmul_f32 oracle");
 }
 
 static void test_rmsnorm_softmax(void) {
@@ -1222,6 +1322,31 @@ static void test_neon_q4_k_parity(void) {
               "neon matmul_q4_k matches scalar within 1e-4 (random input)");
     }
 }
+
+/* The NEON backend has no fused q2_k kernel yet; eosi_neon_matmul_q must
+ * route EOS_DT_Q2_K to the scalar reference (not return UNSUPPORTED), so
+ * q2_k is usable on NEON hosts via the engine dispatch table. */
+static void test_neon_q2_k_dispatch(void) {
+    enum { K = 256 };
+    float    w[K], a[K], cs[1], cv[1];
+    uint8_t  block[84];
+    int      i;
+    const eos_quant_vt_t *vt = eos_quant_find("q2_k");
+    if (vt == NULL) { CHECK(0, "q2_k scheme registered for neon dispatch"); return; }
+    for (i = 0; i < K; ++i) {
+        w[i] = (float)((i * 3 % 17) - 8) / 8.0f;
+        a[i] = (float)((i % 5) - 2) * 0.25f;
+    }
+    CHECK_OK(vt->quantize(w, block, K), "q2_k quantize for neon dispatch OK");
+    {
+        eos_status_t s1 = eosi_scalar_matmul_q2_k(a, block, cs, 1, 1, K);
+        eos_status_t s2 = eosi_neon_matmul_q(a, block, EOS_DT_Q2_K, cv, 1, 1, K);
+        CHECK(s1 == EOS_OK && s2 == EOS_OK,
+              "neon_matmul_q routes q2_k (both OK, not UNSUPPORTED)");
+        CHECK(approx_eq(cv[0], cs[0], 1e-6f),
+              "neon_matmul_q q2_k == scalar q2_k");
+    }
+}
 #endif
 
 /* ------------------------------------------------------------------ */
@@ -1664,6 +1789,9 @@ int main(void) {
     test_matmul_q4_k_oracle();
     test_q8_0_dequant_quant_roundtrip();
     test_q1_58_roundtrip();
+    test_q2_k_known_vector();
+    test_q2_k_roundtrip();
+    test_matmul_q2_k_oracle();
     test_rmsnorm_softmax();
     test_silu_gelu_rope();
     test_model_open_no_file();
@@ -1684,6 +1812,7 @@ int main(void) {
 #endif
 #if EOSLLM_HAVE_KERNEL_NEON
     test_neon_q4_k_parity();
+    test_neon_q2_k_dispatch();
 #endif
     fprintf(stdout, "\n%d/%d checks passed\n", g_total - g_failed, g_total);
     return g_failed == 0 ? 0 : 1;
