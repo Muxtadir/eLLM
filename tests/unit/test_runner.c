@@ -452,6 +452,93 @@ static void test_matmul_q1_58_invalid_args(void) {
           "matmul_q1_58 accepts K == 0 (zero blocks, no trailing partial)");
 }
 
+/* Returns the registered backend named `want`, or NULL. */
+static const eos_backend_vt_t *find_backend(const char *want) {
+    eosi_registry_t *r = eosi_registry();
+    size_t i;
+    for (i = 0; i < r->n_backends; ++i) {
+        if (r->backends[i] != NULL && r->backends[i]->name != NULL
+            && strcmp(r->backends[i]->name, want) == 0) {
+            return r->backends[i];
+        }
+    }
+    return NULL;
+}
+
+/*
+ * The direct-call tests above would still pass if the EOS_DT_Q1_58 arm
+ * were deleted from a matmul_q dispatcher, because they never go through
+ * one. Drive the dispatch layer itself and compare against the direct
+ * kernel. n = 2 with opposite weight rows, so row indexing is checked
+ * too: a dispatcher that ignored `n` would return c[0] == c[1].
+ */
+static void test_matmul_q1_58_dispatch(void) {
+    enum { K = 160, N = 2 };
+    uint8_t    blocks[N * 36];
+    float      a[K], c_disp[N], c_direct[N];
+    eosi_f16_t scale_h = eosi_f32_to_f16(0.5f);
+    uint16_t   n_zeros = 0;
+    int i;
+    const char *names[3];
+    int n_names = 0;
+    int bi;
+
+    memset(blocks, 0, sizeof(blocks));
+    /* row 0: qs byte 242 == five +1 trits.  row 1: qs byte 0 == five -1. */
+    memcpy(blocks + 0, &scale_h, 2);
+    memcpy(blocks + 2, &n_zeros, 2);
+    for (i = 0; i < 32; ++i) blocks[4 + i] = 242;
+    memcpy(blocks + 36 + 0, &scale_h, 2);
+    memcpy(blocks + 36 + 2, &n_zeros, 2);
+    for (i = 0; i < 32; ++i) blocks[36 + 4 + i] = 0;
+
+    for (i = 0; i < K; ++i) a[i] = 0.1f * (float)i - 8.0f;
+
+    CHECK_OK(eosi_scalar_matmul_q1_58(a, blocks, c_direct, 1, N, K),
+             "q1_58 direct call OK (n=2)");
+    CHECK(!approx_eq(c_direct[0], c_direct[1], 1e-6f),
+          "q1_58 n=2 rows differ, so row indexing is actually exercised");
+
+    names[n_names++] = "scalar";
+#if EOSLLM_HAVE_KERNEL_AVX2
+    if (eos_backend_available("x86_avx2")) names[n_names++] = "x86_avx2";
+#endif
+#if EOSLLM_HAVE_KERNEL_NEON
+    if (eos_backend_available("arm_neon")) names[n_names++] = "arm_neon";
+#endif
+
+    for (bi = 0; bi < n_names; ++bi) {
+        const eos_backend_vt_t *vt = find_backend(names[bi]);
+        eos_status_t s_disp;
+        char msg[160];
+
+        sprintf(msg, "backend %s is registered", names[bi]);
+        CHECK(vt != NULL, msg);
+        if (vt == NULL) continue;
+
+        sprintf(msg, "backend %s exposes matmul_q", names[bi]);
+        CHECK(vt->ops.matmul_q != NULL, msg);
+        if (vt->ops.matmul_q == NULL) continue;
+
+        c_disp[0] = c_disp[1] = 0.0f;
+        s_disp = vt->ops.matmul_q(a, blocks, EOS_DT_Q1_58, c_disp, 1, N, K);
+
+        sprintf(msg, "%s matmul_q dispatch accepts EOS_DT_Q1_58", names[bi]);
+        CHECK(s_disp == EOS_OK, msg);
+
+        sprintf(msg, "%s matmul_q q1_58 matches the direct kernel (both rows)",
+                names[bi]);
+        CHECK(approx_eq(c_disp[0], c_direct[0], 1e-6f)
+              && approx_eq(c_disp[1], c_direct[1], 1e-6f), msg);
+
+        sprintf(msg, "%s matmul_q q1_58 rejects invalid K like the direct call",
+                names[bi]);
+        CHECK(vt->ops.matmul_q(a, blocks, EOS_DT_Q1_58, c_disp, 1, N, K - 1)
+                  == eosi_scalar_matmul_q1_58(a, blocks, c_disp, 1, N, K - 1),
+              msg);
+    }
+}
+
 static void test_rmsnorm_softmax(void) {
     static const float x1[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
     float y1[4]; float s2[4] = { 0,1,2,3 }; float sum = 0; int i;
@@ -1843,6 +1930,7 @@ int main(void) {
     test_q1_58_known_vector();
     test_matmul_q1_58_oracle();
     test_matmul_q1_58_invalid_args();
+    test_matmul_q1_58_dispatch();
     test_rmsnorm_softmax();
     test_silu_gelu_rope();
     test_model_open_no_file();
