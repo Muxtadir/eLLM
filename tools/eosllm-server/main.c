@@ -279,7 +279,8 @@ static void render_caps_json(char *out, size_t cap) {
         "  \"runtime_bits\": {\n"
         "    \"avx2\":   %u, \"avx512\": %u, \"neon\":   %u, \"sve\":    %u,\n"
         "    \"rvv\":    %u, \"hvx\":    %u, \"npu\":    %u\n"
-        "  }\n"
+        "  },\n"
+        "  \"eosm_max_version\": %u\n"
         "}\n",
         eos_version_string(), eos_abi_version(), EOSLLM_SERVER_VERSION,
         c.have_posix,
@@ -304,7 +305,8 @@ static void render_caps_json(char *out, size_t cap) {
         (c.runtime_bits & EOS_CAPS_RT_SVE)    ? 1u : 0u,
         (c.runtime_bits & EOS_CAPS_RT_RVV)    ? 1u : 0u,
         (c.runtime_bits & EOS_CAPS_RT_HVX)    ? 1u : 0u,
-        (c.runtime_bits & EOS_CAPS_RT_NPU)    ? 1u : 0u);
+        (c.runtime_bits & EOS_CAPS_RT_NPU)    ? 1u : 0u,
+        c.eosm_max_version);
 }
 
 /* ------------------------------------------------------------------ */
