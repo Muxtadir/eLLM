@@ -420,6 +420,38 @@ static void test_matmul_q1_58_oracle(void) {
     CHECK(approx_eq(cq[0], cf[0], 1e-3f), "q1_58 matmul == f32 reference");
 }
 
+static void test_matmul_q1_58_invalid_args(void) {
+    /* TESTING.md requires the failure cases, not only the happy path.
+     * The kernel rejects NULL arguments and any K that is not a whole
+     * number of 160-element blocks. */
+    enum { K = 160 };
+    uint8_t block[36];
+    float   a[K], c[1];
+    int     i;
+
+    memset(block, 0, sizeof(block));
+    for (i = 0; i < K; ++i) a[i] = 1.0f;
+
+    CHECK(eosi_scalar_matmul_q1_58(NULL, block, c, 1, 1, K)
+              == EOS_E_INVALID_ARG,
+          "matmul_q1_58 rejects NULL a");
+    CHECK(eosi_scalar_matmul_q1_58(a, NULL, c, 1, 1, K)
+              == EOS_E_INVALID_ARG,
+          "matmul_q1_58 rejects NULL b_q");
+    CHECK(eosi_scalar_matmul_q1_58(a, block, NULL, 1, 1, K)
+              == EOS_E_INVALID_ARG,
+          "matmul_q1_58 rejects NULL c");
+    CHECK(eosi_scalar_matmul_q1_58(a, block, c, 1, 1, K - 1)
+              == EOS_E_INVALID_ARG,
+          "matmul_q1_58 rejects K not a multiple of 160 (159)");
+    CHECK(eosi_scalar_matmul_q1_58(a, block, c, 1, 1, K + 1)
+              == EOS_E_INVALID_ARG,
+          "matmul_q1_58 rejects K not a multiple of 160 (161)");
+    CHECK(eosi_scalar_matmul_q1_58(a, block, c, 1, 1, 0)
+              == EOS_OK,
+          "matmul_q1_58 accepts K == 0 (zero blocks, no trailing partial)");
+}
+
 static void test_rmsnorm_softmax(void) {
     static const float x1[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
     float y1[4]; float s2[4] = { 0,1,2,3 }; float sum = 0; int i;
@@ -1810,6 +1842,7 @@ int main(void) {
     test_q1_58_roundtrip();
     test_q1_58_known_vector();
     test_matmul_q1_58_oracle();
+    test_matmul_q1_58_invalid_args();
     test_rmsnorm_softmax();
     test_silu_gelu_rope();
     test_model_open_no_file();

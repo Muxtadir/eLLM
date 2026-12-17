@@ -90,6 +90,7 @@ static eos_status_t matmul_w(const eosi_text_t *st,
         }
         case EOS_DT_Q8_0:
         case EOS_DT_Q4_K:
+        case EOS_DT_Q1_58:
             if (st->ops->matmul_q == NULL) return EOS_E_UNSUPPORTED;
             return st->ops->matmul_q(x, wd, eos_tensor_dtype(w),
                                      y, 1, out_dim, in_dim);

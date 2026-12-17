@@ -78,7 +78,7 @@ static const eos_backend_vt_t k_avx2 = {
     "x86_avx2", 50, avx2_probe,
     {
         avx2_matmul_f32,
-        eosi_avx2_matmul_q,   /* Q4_K fast-path; Q8_0 -> scalar; others -> unsupported */
+        eosi_avx2_matmul_q,   /* Q4_K fast-path; Q8_0/Q1_58 -> scalar; others -> unsupported */
         NULL,           /* rmsnorm    — falls back to scalar */
         NULL, NULL, NULL, NULL
     }

@@ -165,6 +165,9 @@ eos_status_t eosi_avx2_matmul_q(const float *a, const void *b_q,
         case EOS_DT_Q8_0:
             /* No AVX2 q8_0 yet — fall back to scalar reference. */
             return eosi_scalar_matmul_q8_0(a, b_q, c, m, n, k);
+        case EOS_DT_Q1_58:
+            /* No AVX2 q1_58 yet — scalar fallback, same as q8_0 above. */
+            return eosi_scalar_matmul_q1_58(a, b_q, c, m, n, k);
         default:
             return EOS_E_UNSUPPORTED;
     }
