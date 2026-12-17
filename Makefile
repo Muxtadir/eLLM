@@ -523,6 +523,13 @@ server-smoke: server
 	cp=$$(curl -sS "http://127.0.0.1:$$port/caps"); \
 	echo "$$cp" | grep -q '"library_version"' \
 	  || { echo "FAIL: /caps missing library_version"; echo "$$cp"; cat /tmp/eosllm-server.log; exit 1; }; \
+	echo "$$cp" | grep -q '"eosm_max_version"' \
+	  || { echo "FAIL: /caps missing eosm_max_version"; echo "$$cp"; cat /tmp/eosllm-server.log; exit 1; }; \
+	srv_v=$$(echo "$$cp" | sed -n 's/.*"eosm_max_version"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' | head -1); \
+	cli_v=$$(./$(CLI_BIN) --caps | sed -n 's/.*"eosm_max_version"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' | head -1); \
+	[ -n "$$srv_v" ] && [ "$$srv_v" = "$$cli_v" ] \
+	  || { echo "FAIL: /caps eosm_max_version=$$srv_v but --caps reports $$cli_v"; echo "$$cp"; cat /tmp/eosllm-server.log; exit 1; }; \
+	echo "server-smoke: /caps eosm_max_version=$$srv_v matches --caps"; \
 	bash tests/server/test_content_length.sh; \
 	echo "server-smoke: OK"
 
