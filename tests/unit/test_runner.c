@@ -1848,6 +1848,134 @@ static void test_gguf_synthetic_roundtrip(void) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Regression test for issue #88: eos_model_open must not leak the
+ * underlying file handle on a SUCCESSFUL open. The built-in readers
+ * copy the whole file into their own buffer and keep no reference to
+ * the stream, so eos_model_open closes the handle once open() returns.
+ *
+ * Exercised through the real-file path (eos_model_open(path,...)),
+ * which is where the leak lived — the other GGUF test uses an in-memory
+ * stream and never touches the OS file shim.
+ *
+ * LeakSanitizer is unavailable on macOS, so this proves the fix
+ * deterministically without it: on POSIX we sample the lowest free fd
+ * (open("/dev/null") then close) before and after N open/close cycles;
+ * a one-handle-per-open leak makes that fd number climb by ~N. On other
+ * hosts we fall back to asserting N cycles succeed without exhausting
+ * handles (a leak would eventually make fopen fail well before N).
+ */
+#if defined(__unix__) || defined(__APPLE__) || defined(__linux__)
+#  include <fcntl.h>
+#  include <unistd.h>
+#  define EOS_TEST_HAVE_FD_PROBE 1
+#else
+#  define EOS_TEST_HAVE_FD_PROBE 0
+#endif
+
+#if EOS_TEST_HAVE_FD_PROBE
+/* Returns the lowest currently-free fd number, or -1 on failure. With
+ * no descriptors leaked between calls this value is stable. */
+static int lowest_free_fd(void) {
+    int fd = open("/dev/null", O_RDONLY);
+    if (fd < 0) return -1;
+    close(fd);
+    return fd;
+}
+#endif
+
+static void test_model_open_no_fd_leak(void) {
+    /* Write the synthetic GGUF built above to a temp file so the open
+     * goes through the real OS file shim (fopen/fclose). */
+    char path[L_tmpnam + 16];
+    FILE *f;
+    const int N = 64;
+    int i;
+    int opened_ok = 0;
+
+    /* Rebuild the synthetic GGUF bytes into gg_buf (same layout as
+     * test_gguf_synthetic_roundtrip). */
+    gg_pos = 0;
+    gg_u32(GGUF_MAGIC_LE);
+    gg_u32(GGUF_VER);
+    gg_u64(1);
+    gg_u64(2);
+    gg_lstr("general.architecture");
+    gg_u32(GGUFV_STRING);
+    gg_lstr("test");
+    gg_lstr("general.alignment");
+    gg_u32(GGUFV_U32);
+    gg_u32(32);
+    gg_lstr("x.f32");
+    gg_u32(1);
+    gg_u64(4);
+    gg_u32(GGML_F32);
+    gg_u64(0);
+    while ((gg_pos & 31u) != 0u) { uint8_t z = 0; gg_append(&z, 1); }
+    {
+        static const float weights[4] = { 1.0f, 2.0f, 3.0f, 4.0f };
+        gg_append(weights, sizeof(weights));
+    }
+    CHECK(gg_pos <= sizeof(gg_buf), "fd-leak: synthetic GGUF fits in buffer");
+
+    {
+        const char *dir = getenv("TMPDIR");
+        if (dir == NULL || dir[0] == '\0') dir = "/tmp";
+        /* Keep it simple and portable: a fixed name under the temp dir.
+         * The test owns this path for its duration. */
+        snprintf(path, sizeof(path), "%s/eos_fdleak_test.gguf", dir);
+    }
+    f = fopen(path, "wb");
+    CHECK(f != NULL, "fd-leak: temp model file opens for write");
+    if (f == NULL) return;
+    CHECK(fwrite(gg_buf, 1, gg_pos, f) == gg_pos, "fd-leak: temp model bytes written");
+    fclose(f);
+
+#if EOS_TEST_HAVE_FD_PROBE
+    {
+        int base_fd, after_fd;
+        /* Warm up one cycle so the "before" sample is taken in steady
+         * state (any one-time allocations already done). */
+        {
+            eos_model_t *m = NULL;
+            if (eos_model_open(path, &m) == EOS_OK) { eos_model_close(m); }
+        }
+        base_fd = lowest_free_fd();
+        for (i = 0; i < N; ++i) {
+            eos_model_t *m = NULL;
+            eos_status_t s = eos_model_open(path, &m);
+            if (s == EOS_OK && m != NULL) {
+                opened_ok++;
+                eos_model_close(m);
+            }
+        }
+        after_fd = lowest_free_fd();
+        CHECK(opened_ok == N, "fd-leak: all N opens succeeded");
+        CHECK(base_fd >= 0 && after_fd >= 0, "fd-leak: fd probe works");
+        /* The decisive assertion: with the leak fixed the lowest free
+         * fd does not climb across N open/close cycles. Allow a tiny
+         * slack for unrelated fd churn; a real leak would be ~N. */
+        CHECK(after_fd >= 0 && base_fd >= 0 && (after_fd - base_fd) <= 2,
+              "fd-leak: lowest free fd does not climb across N opens");
+    }
+#else
+    /* Portable fallback: N open/close cycles must all succeed. A
+     * one-handle-per-open leak exhausts the handle table well under a
+     * typical soft limit and makes a later open fail. */
+    for (i = 0; i < N; ++i) {
+        eos_model_t *m = NULL;
+        eos_status_t s = eos_model_open(path, &m);
+        if (s == EOS_OK && m != NULL) {
+            opened_ok++;
+            eos_model_close(m);
+        }
+    }
+    CHECK(opened_ok == N, "fd-leak: all N open/close cycles succeed (no handle exhaustion)");
+#endif
+
+    remove(path);
+}
+
+/* ------------------------------------------------------------------ */
 /* JSONL streaming protocol — shape test. Validates that the documented
  * line schema in docs/cli.md (and consumed by the VS Code + browser
  * extensions) is exactly preserved by a simple synthetic emitter.
@@ -1952,6 +2080,7 @@ int main(void) {
     test_eos_free();
     test_backend_available();
     test_gguf_synthetic_roundtrip();
+    test_model_open_no_fd_leak();
     test_jsonl_protocol_shape();
 #if EOSLLM_HAVE_KERNEL_AVX2
     test_avx2_q4_k_parity();
