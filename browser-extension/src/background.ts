@@ -17,9 +17,6 @@
 interface GenerateRequest {
     kind: "generate";
     prompt: string;
-    maxTokens: number;
-    serverUrl?: string;
-    modelPath?: string;
 }
 
 interface CancelRequest {
@@ -76,7 +73,6 @@ function broadcastDone(reason: string, nTokens: number, detail?: string): void {
 async function streamGenerate(
     settings: Settings,
     prompt: string,
-    maxTokens: number,
 ): Promise<void> {
     if (active !== null) {
         active.abort();
@@ -87,7 +83,7 @@ async function streamGenerate(
 
     const url  = `${settings.serverUrl.replace(/\/$/, "")}/generate`;
     const body: Record<string, unknown> = {
-        prompt, max_tokens: maxTokens,
+        prompt, max_tokens: settings.maxTokens,
     };
     if (settings.modelPath.length > 0) { body.model = settings.modelPath; }
 
@@ -187,7 +183,7 @@ chrome.runtime.onMessage.addListener((
     }
     if (msg.kind === "generate") {
         loadSettings().then((s) =>
-            streamGenerate(s, msg.prompt, msg.maxTokens)
+            streamGenerate(s, msg.prompt)
         ).catch((e: Error) =>
             broadcastDone("error", 0, e.message));
         sendResponse({ ok: true });

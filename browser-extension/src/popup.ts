@@ -34,7 +34,7 @@ function send(): void {
     append(wrap);
 
     void chrome.runtime.sendMessage({
-        kind: "generate", prompt: text, maxTokens: 256,
+        kind: "generate", prompt: text,
     });
 }
 
