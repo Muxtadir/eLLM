@@ -25,6 +25,36 @@
 /* Internal — same convention as tools/eosllm-bench / tools/eosllm-convert. */
 #include "../../src/core/internal.h"
 
+/* JSON string escaping for --metadata output (#87). CLI-local. */
+#include "json_escape.h"
+
+/*
+ * Print `s` to stdout as a quoted, JSON-escaped string literal (#87).
+ * Model paths and metadata values can hold a double-quote, a backslash or
+ * a control byte; printed raw with "%s" they break the JSON. A small stack
+ * buffer covers the common case; anything longer escapes into a one-off
+ * heap buffer sized from json_escape_into's reported need. On an allocation
+ * failure the field is emitted as an empty string rather than invalid JSON.
+ */
+static void print_json_str(const char *s) {
+    char   stackbuf[256];
+    size_t need = json_escape_into(stackbuf, sizeof(stackbuf), s);
+    if (need < sizeof(stackbuf)) {
+        fprintf(stdout, "\"%s\"", stackbuf);
+        return;
+    }
+    {
+        char *heap = (char *)malloc(need + 1);
+        if (heap == NULL) {
+            fprintf(stdout, "\"\"");
+            return;
+        }
+        (void)json_escape_into(heap, need + 1, s);
+        fprintf(stdout, "\"%s\"", heap);
+        free(heap);
+    }
+}
+
 static void usage(void) {
     fprintf(stderr,
         "Usage: eosllm-cli --model <path.gguf> --prompt \"<text>\" [--n N]\n"
@@ -435,8 +465,10 @@ int main(int argc, char **argv) {
                     eos_last_error() ? eos_last_error() : "(no context)");
             return 1;
         }
-        fprintf(stdout, "{\n  \"path\": \"%s\",\n  \"num_tensors\": %zu,\n  \"metadata\": {\n",
-                meta_path, eos_model_num_tensors(mm));
+        fprintf(stdout, "{\n  \"path\": ");
+        print_json_str(meta_path);
+        fprintf(stdout, ",\n  \"num_tensors\": %zu,\n  \"metadata\": {\n",
+                eos_model_num_tensors(mm));
         {
             /* Walk a fixed list of well-known Llama / Qwen / generic
              * keys. Each accessor is the public eos_model_meta_*; if
@@ -462,14 +494,19 @@ int main(int argc, char **argv) {
                 const char *v = eos_model_meta_str(mm, *k);
                 if (v == NULL) continue;
                 if (!first) fprintf(stdout, ",\n");
-                fprintf(stdout, "    \"%s\": \"%s\"", *k, v);
+                fprintf(stdout, "    ");
+                print_json_str(*k);
+                fprintf(stdout, ": ");
+                print_json_str(v);
                 first = 0;
             }
             for (k = u64_keys; *k != NULL; ++k) {
                 uint64_t v = 0;
                 if (eos_model_meta_u64(mm, *k, &v) != EOS_OK) continue;
                 if (!first) fprintf(stdout, ",\n");
-                fprintf(stdout, "    \"%s\": %llu", *k, (unsigned long long)v);
+                fprintf(stdout, "    ");
+                print_json_str(*k);
+                fprintf(stdout, ": %llu", (unsigned long long)v);
                 first = 0;
             }
             fprintf(stdout, "\n  }\n}\n");

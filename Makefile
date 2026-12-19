@@ -465,11 +465,13 @@ smoke-all: cli
 	o=$$(bash tests/fuzz/test_metadata.sh 2>&1); \
 	echo "$$o" | grep -q '"general.architecture": "smoke"' \
 	  || { echo "FAIL: --metadata smoke missing architecture key"; echo "$$o"; exit 1; }; \
+	echo "--- metadata-json-escaping ---"; \
+	bash tests/cli/test_metadata_json_escaping.sh; \
 	echo "--- stop-at-eos ---"; \
 	bash tests/cli/test_stop_at_eos.sh; \
 	echo "--- count-args ---"; \
 	bash tests/cli/test_count_args.sh; \
-	echo "smoke-all: OK (8 variants, expected output verified in each)"
+	echo "smoke-all: OK (9 variants, expected output verified in each)"
 
 # all-checks: one-command "is the tree healthy" gate. Chains every
 # correctness + lifecycle + sanitizer + perf-regression check that

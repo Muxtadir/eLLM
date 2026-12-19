@@ -26,6 +26,9 @@
 #include "kernels/neon/neon_internal.h"
 #endif
 
+/* CLI-local JSON escaper used by `eosllm-cli --metadata` (#87). */
+#include "../../tools/eosllm-cli/json_escape.h"
+
 static int g_failed = 0;
 static int g_total  = 0;
 
@@ -1919,6 +1922,53 @@ static void test_jsonl_protocol_shape(void) {
 
 /* ------------------------------------------------------------------ */
 
+/* #87: the CLI's --metadata mode escapes model paths and string metadata
+ * values through json_escape_into() so the output is valid JSON even when a
+ * string holds a double-quote, a backslash or a control byte. These checks
+ * pin the escaped bytes for each JSON escape rule and confirm plain and
+ * UTF-8 bytes pass through untouched, plus snprintf-style truncation. */
+static void test_cli_json_escape(void) {
+    char buf[64];
+    size_t need;
+
+    need = json_escape_into(buf, sizeof(buf), "plain");
+    CHECK(need == 5 && !strcmp(buf, "plain"),
+          "json_escape: plain ASCII passes through");
+
+    need = json_escape_into(buf, sizeof(buf), "a\"b");
+    CHECK(need == 4 && !strcmp(buf, "a\\\"b"),
+          "json_escape: double-quote -> \\\"");
+
+    need = json_escape_into(buf, sizeof(buf), "C:\\x");
+    CHECK(need == 5 && !strcmp(buf, "C:\\\\x"),
+          "json_escape: backslash -> \\\\");
+
+    need = json_escape_into(buf, sizeof(buf), "a\nb\tc\r\f\bd");
+    CHECK(need == 14 && !strcmp(buf, "a\\nb\\tc\\r\\f\\bd"),
+          "json_escape: \\n \\t \\r \\f \\b short forms");
+
+    /* 0x01 and 0x1f have no short form -> \u00XX (lowercase hex). */
+    need = json_escape_into(buf, sizeof(buf), "\x01\x1f");
+    CHECK(need == 12 && !strcmp(buf, "\\u0001\\u001f"),
+          "json_escape: other control bytes -> \\u00XX");
+
+    /* UTF-8 (bytes >= 0x20) is copied verbatim. */
+    need = json_escape_into(buf, sizeof(buf), "caf\xc3\xa9/x");
+    CHECK(need == 7 && !strcmp(buf, "caf\xc3\xa9/x"),
+          "json_escape: UTF-8 bytes and '/' pass through");
+
+    need = json_escape_into(NULL, 0, "abc");
+    CHECK(need == 3, "json_escape: NULL/0 dst reports needed length");
+
+    /* Truncation: a 1-char dst holds only the NUL, need is still full. */
+    {
+        char tiny[1] = { 'Z' };
+        need = json_escape_into(tiny, sizeof(tiny), "a\"b");
+        CHECK(need == 4 && tiny[0] == '\0',
+              "json_escape: snprintf-style truncation + NUL-termination");
+    }
+}
+
 int main(void) {
     fprintf(stdout, "eosllm Phase 0/1/2 unit tests — version %s, ABI %d\n",
             eos_version_string(), eos_abi_version());
@@ -1953,6 +2003,7 @@ int main(void) {
     test_backend_available();
     test_gguf_synthetic_roundtrip();
     test_jsonl_protocol_shape();
+    test_cli_json_escape();
 #if EOSLLM_HAVE_KERNEL_AVX2
     test_avx2_q4_k_parity();
     test_avx2_q4_k_int8_parity();
