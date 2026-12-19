@@ -46,6 +46,8 @@
 #include "eosllm/model.h"
 #include "eosllm/os.h"
 
+#include "http_headers.h"
+
 /* ------------------------------------------------------------------ */
 /* Cross-platform socket includes                                      */
 /* ------------------------------------------------------------------ */
@@ -601,15 +603,20 @@ static void serve_one(SOCKET cli) {
             return;
         }
         if (strcmp(method, "POST") == 0 && strcmp(path, "/generate") == 0) {
-            /* Locate Content-Length to bound the body read. Validate it
-             * like the CLI counts (#40): a negative or malformed value
+            /* Locate Content-Length to bound the body read. The lookup
+             * is case-insensitive and anchored to a header-name token
+             * within the header block only (#43), so neither
+             * "content-length:" nor a stray "Content-Length:" in the
+             * body changes how much we read. Validate it like the CLI
+             * counts (#40): a negative or malformed value
              * used to flow through atoi() into a (size_t) cast, so "-1"
              * became SIZE_MAX and handle_generate() read out of bounds
              * (#41). Malformed -> 400, over the request cap -> 413. */
-            const char *cl = strstr(req, "Content-Length:");
+            const char *cl = eos_http_find_header(req, header_end,
+                                                  "Content-Length");
             size_t body_len = 0;
             if (cl != NULL) {
-                int rc = parse_content_length(cl + 15, &body_len);
+                int rc = parse_content_length(cl, &body_len);
                 if (rc < 0) { respond_400(cli, "malformed Content-Length"); return; }
                 if (rc > 0) { respond_413(cli); return; }
             }

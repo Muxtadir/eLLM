@@ -15,6 +15,7 @@
 /* Internal headers reachable via -Isrc. */
 #include "kernels/scalar/scalar.h"
 #include "util/f16.h"
+#include "../../tools/eosllm-server/http_headers.h"
 #include "util/sha256.h"
 #include "core/internal.h"
 #include "core/model_internal.h"
@@ -1919,6 +1920,96 @@ static void test_jsonl_protocol_shape(void) {
 
 /* ------------------------------------------------------------------ */
 
+/* HTTP Content-Length header matching (#43). Exercises the real
+ * eos_http_find_header() the server uses to bound the body read: it
+ * must match the header name case-insensitively and anchored to the
+ * full name token, over the header block only — never a substring,
+ * a decoy header, or the literal string inside the body. The helper
+ * returns a pointer to the value text (or NULL); we convert with
+ * strtol, which is exactly how the server's parse_content_length()
+ * reads it. */
+static long test_cl_value(const char *req) {
+    /* The header block runs up to and including the CRLFCRLF; find it
+     * the same way serve_one() does. A request with no terminator has
+     * no header block, so treat its whole length as the block. */
+    const char *term = strstr(req, "\r\n\r\n");
+    size_t header_len = term ? (size_t)(term - req) + 4 : strlen(req);
+    const char *v = eos_http_find_header(req, header_len, "Content-Length");
+    if (v == NULL) return -1;        /* sentinel: header not present */
+    return strtol(v, NULL, 10);
+}
+
+static void test_http_content_length_match(void) {
+    /* Canonical spelling. */
+    CHECK(test_cl_value(
+              "POST /generate HTTP/1.1\r\n"
+              "Host: x\r\n"
+              "Content-Length: 12\r\n"
+              "\r\nbodybodybody") == 12,
+          "content-length: canonical Content-Length parses to 12");
+
+    /* All-lowercase name (RFC 9110 §8.6: names are case-insensitive). */
+    CHECK(test_cl_value(
+              "POST /generate HTTP/1.1\r\n"
+              "content-length: 7\r\n"
+              "\r\nseven!!") == 7,
+          "content-length: lowercase content-length parses to 7");
+
+    /* Mixed case. */
+    CHECK(test_cl_value(
+              "POST /generate HTTP/1.1\r\n"
+              "Content-length: 5\r\n"
+              "\r\nfive!") == 5,
+          "content-length: mixed-case Content-length parses to 5");
+
+    /* Decoy header whose name CONTAINS the literal as a substring must
+     * NOT be treated as the body length (anchored match). */
+    CHECK(test_cl_value(
+              "POST /generate HTTP/1.1\r\n"
+              "X-Content-Length: 99\r\n"
+              "\r\n") == -1,
+          "content-length: X-Content-Length decoy is not matched");
+
+    /* Decoy whose name has the literal as a prefix but a different
+     * token (name must be terminated by ':'). */
+    CHECK(test_cl_value(
+              "POST /generate HTTP/1.1\r\n"
+              "Content-Length-Note: ignore\r\n"
+              "\r\n") == -1,
+          "content-length: Content-Length-Note decoy is not matched");
+
+    /* The literal string appearing in the body must not be mistaken for
+     * the header (unanchored strstr bug: #43). No real header present. */
+    CHECK(test_cl_value(
+              "POST /generate HTTP/1.1\r\n"
+              "Host: x\r\n"
+              "\r\nContent-Length: 4000\r\nreal body") == -1,
+          "content-length: literal in body is not matched");
+
+    /* A real header still wins even when the body also contains the
+     * literal; the body copy is past the header block. */
+    CHECK(test_cl_value(
+              "POST /generate HTTP/1.1\r\n"
+              "Content-Length: 3\r\n"
+              "\r\nContent-Length: 99") == 3,
+          "content-length: real header wins over body copy");
+
+    /* Extra OWS around the value is tolerated (RFC 9110 §5.6.3). */
+    CHECK(test_cl_value(
+              "POST /generate HTTP/1.1\r\n"
+              "Content-Length:   8  \r\n"
+              "\r\neightnnn") == 8,
+          "content-length: surrounding OWS around value tolerated");
+
+    /* First matching header is taken. */
+    CHECK(test_cl_value(
+              "POST /generate HTTP/1.1\r\n"
+              "content-length: 2\r\n"
+              "Content-Length: 50\r\n"
+              "\r\nab") == 2,
+          "content-length: first Content-Length in block is taken");
+}
+
 int main(void) {
     fprintf(stdout, "eosllm Phase 0/1/2 unit tests — version %s, ABI %d\n",
             eos_version_string(), eos_abi_version());
@@ -1953,6 +2044,7 @@ int main(void) {
     test_backend_available();
     test_gguf_synthetic_roundtrip();
     test_jsonl_protocol_shape();
+    test_http_content_length_match();
 #if EOSLLM_HAVE_KERNEL_AVX2
     test_avx2_q4_k_parity();
     test_avx2_q4_k_int8_parity();
