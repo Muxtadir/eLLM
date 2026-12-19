@@ -26,6 +26,11 @@
 #include "kernels/neon/neon_internal.h"
 #endif
 
+/* Server event/JSON helpers (header-only). Tested here so the exact
+ * bytes eosllm-server emits on a failed request are asserted to be
+ * valid JSON — the session_open failure path regressed in issue #86. */
+#include "../../tools/eosllm-server/json_escape.h"
+
 static int g_failed = 0;
 static int g_total  = 0;
 
@@ -1848,6 +1853,176 @@ static void test_gguf_synthetic_roundtrip(void) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Server error-event JSON validity — guards issue #86. The daemon's
+ * session_open failure branch used to byte-patch its "done" payload and
+ * splice eos_last_error() in unescaped, producing a line JSON.parse
+ * rejects (e.g. ...metadata)")"}). Both paths now flow through
+ * eos_json_error_event() / eos_json_escape(); these tests assert the
+ * emitted bytes are always valid JSON (balanced, quoted, escaped).
+ *
+ * The validator below is a strict minimal JSON scanner sufficient for
+ * the flat {"k":"v",...} objects the server emits. It returns 1 only
+ * for a well-formed value and verifies every quote/escape/brace, so a
+ * regression that reintroduces an unescaped quote or a stray brace
+ * fails the check. It does not shell out or link the daemon. */
+static const char *json_skip_ws(const char *p) {
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
+    return p;
+}
+
+/* Validate a JSON string starting at the opening quote. On success
+ * returns the pointer just past the closing quote; on error, NULL. */
+static const char *json_scan_string(const char *p) {
+    if (*p != '"') return NULL;
+    ++p;
+    for (;;) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '\0') return NULL;            /* unterminated */
+        if (c == '"') return p + 1;            /* closed */
+        if (c < 0x20) return NULL;             /* raw control byte: invalid */
+        if (c == '\\') {
+            char e = p[1];
+            if (e == '"' || e == '\\' || e == '/' || e == 'b' ||
+                e == 'f' || e == 'n' || e == 'r' || e == 't') {
+                p += 2;
+            } else if (e == 'u') {
+                int k;
+                for (k = 2; k < 6; ++k) {
+                    char h = p[k];
+                    int ok = (h >= '0' && h <= '9') ||
+                             (h >= 'a' && h <= 'f') ||
+                             (h >= 'A' && h <= 'F');
+                    if (!ok) return NULL;
+                }
+                p += 6;
+            } else {
+                return NULL;                   /* invalid escape */
+            }
+        } else {
+            ++p;
+        }
+    }
+}
+
+/* Validate a flat JSON object {"str":"str", ...}. The server only emits
+ * string-valued and integer-valued fields; this scanner accepts both.
+ * Returns 1 if `s` is a single well-formed object with nothing after. */
+static int json_object_is_valid(const char *s) {
+    const char *p = json_skip_ws(s);
+    if (*p != '{') return 0;
+    p = json_skip_ws(p + 1);
+    if (*p == '}') return json_skip_ws(p + 1)[0] == '\0';
+    for (;;) {
+        /* key */
+        p = json_scan_string(p);
+        if (p == NULL) return 0;
+        p = json_skip_ws(p);
+        if (*p != ':') return 0;
+        p = json_skip_ws(p + 1);
+        /* value: string or integer */
+        if (*p == '"') {
+            p = json_scan_string(p);
+            if (p == NULL) return 0;
+        } else if (*p == '-' || (*p >= '0' && *p <= '9')) {
+            if (*p == '-') ++p;
+            if (!(*p >= '0' && *p <= '9')) return 0;
+            while (*p >= '0' && *p <= '9') ++p;
+        } else {
+            return 0;
+        }
+        p = json_skip_ws(p);
+        if (*p == ',') { p = json_skip_ws(p + 1); continue; }
+        if (*p == '}') return json_skip_ws(p + 1)[0] == '\0';
+        return 0;
+    }
+}
+
+static void test_server_error_event_json(void) {
+    char msg[512];
+
+    /* Sanity: the validator rejects the exact malformed line from
+     * issue #86, and accepts a correct object. */
+    CHECK(!json_object_is_valid(
+              "{\"reason\":\"error\",\"detail\":\"session_open: not found "
+              "(x)\")\"}"),
+          "json: issue #86 malformed line is rejected by validator");
+    CHECK(json_object_is_valid(
+              "{\"reason\":\"error\",\"detail\":\"ok\"}"),
+          "json: well-formed error object accepted by validator");
+
+    /* The reproduction case from issue #86: a long eos_last_error()
+     * containing parentheses, spliced in. Must now be valid JSON. */
+    {
+        char detail[480];
+        const char *e = "session_open: text decoder open failed "
+                        "(check general.architecture metadata)";
+        snprintf(detail, sizeof(detail), "%s (%s)", "not found", e);
+        (void)eos_json_error_event(msg, sizeof(msg), "session_open: ", detail);
+        CHECK(json_object_is_valid(msg),
+              "json: issue #86 session_open failure event is valid JSON");
+    }
+
+    /* NULL detail → prefix only, still balanced and valid. */
+    (void)eos_json_error_event(msg, sizeof(msg), "model_open: ", NULL);
+    CHECK(json_object_is_valid(msg),
+          "json: error event with NULL detail is valid JSON");
+
+    /* Status-only detail (model_open/feed paths) is valid. */
+    (void)eos_json_error_event(msg, sizeof(msg), "feed: ", "EOS_E_UNSUPPORTED");
+    CHECK(json_object_is_valid(msg),
+          "json: status-only error event is valid JSON");
+}
+
+static void test_server_json_escape(void) {
+    char out[256];
+    char msg[256];
+
+    /* Each character class that needs escaping produces valid JSON when
+     * wrapped by the error event, and the escaped forms are correct. */
+    eos_json_escape(out, sizeof(out), "a\"b");
+    CHECK(strcmp(out, "a\\\"b") == 0, "escape: double quote → \\\"");
+
+    eos_json_escape(out, sizeof(out), "a\\b");
+    CHECK(strcmp(out, "a\\\\b") == 0, "escape: backslash → \\\\");
+
+    eos_json_escape(out, sizeof(out), "a\nb\tc\rd");
+    CHECK(strcmp(out, "a\\nb\\tc\\rd") == 0,
+          "escape: newline/tab/return → \\n \\t \\r");
+
+    eos_json_escape(out, sizeof(out), "x\x01y\x1fz");
+    CHECK(strcmp(out, "x\\u0001y\\u001fz") == 0,
+          "escape: other control bytes → \\u00XX");
+
+    eos_json_escape(out, sizeof(out), "\b\f");
+    CHECK(strcmp(out, "\\b\\f") == 0, "escape: backspace/formfeed → \\b \\f");
+
+    /* NULL and empty are handled without overrun. */
+    eos_json_escape(out, sizeof(out), "");
+    CHECK(out[0] == '\0', "escape: empty string yields empty output");
+    eos_json_escape(out, sizeof(out), NULL);
+    CHECK(out[0] == '\0', "escape: NULL source yields empty output");
+
+    /* A string full of every troublesome character, routed through the
+     * full event builder, is still parseable JSON. */
+    (void)eos_json_error_event(msg, sizeof(msg), "session_open: ",
+                               "he said \"hi\"\\path\nline\there\x01end");
+    CHECK(json_object_is_valid(msg),
+          "json: error string with quote/backslash/control is valid JSON");
+
+    /* Oversized detail is truncated on an escape boundary, not mid-
+     * sequence, so the wrapped object stays valid. */
+    {
+        char big[600];
+        size_t i;
+        for (i = 0; i < sizeof(big) - 1; ++i) big[i] = '"';
+        big[sizeof(big) - 1] = '\0';
+        (void)eos_json_error_event(msg, sizeof(msg), "session_open: ", big);
+        CHECK(json_object_is_valid(msg),
+              "json: oversized escaped detail truncates to valid JSON");
+    }
+}
+
+/* ------------------------------------------------------------------ */
 /* JSONL streaming protocol — shape test. Validates that the documented
  * line schema in docs/cli.md (and consumed by the VS Code + browser
  * extensions) is exactly preserved by a simple synthetic emitter.
@@ -1952,6 +2127,8 @@ int main(void) {
     test_eos_free();
     test_backend_available();
     test_gguf_synthetic_roundtrip();
+    test_server_json_escape();
+    test_server_error_event_json();
     test_jsonl_protocol_shape();
 #if EOSLLM_HAVE_KERNEL_AVX2
     test_avx2_q4_k_parity();

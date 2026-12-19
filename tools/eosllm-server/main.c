@@ -46,6 +46,8 @@
 #include "eosllm/model.h"
 #include "eosllm/os.h"
 
+#include "json_escape.h"
+
 /* ------------------------------------------------------------------ */
 /* Cross-platform socket includes                                      */
 /* ------------------------------------------------------------------ */
@@ -432,9 +434,8 @@ static void handle_generate(SOCKET s, const char *body, size_t blen) {
         st = eos_model_open(model_path, &m);
         if (st != EOS_OK || m == NULL) {
             char msg[512];
-            snprintf(msg, sizeof(msg),
-                     "{\"reason\":\"error\",\"detail\":\"model_open: %s\"}",
-                     eos_status_str(st));
+            (void)eos_json_error_event(msg, sizeof(msg),
+                                       "model_open: ", eos_status_str(st));
             (void)sse_event(s, "done", msg);
             return;
         }
@@ -445,14 +446,17 @@ static void handle_generate(SOCKET s, const char *body, size_t blen) {
     st = eos_session_open(m, &params, &ss);
     if (st != EOS_OK || ss == NULL) {
         char msg[512];
+        char detail[480];
         const char *e = eos_last_error();
-        snprintf(msg, sizeof(msg),
-                 "{\"reason\":\"error\",\"detail\":\"session_open: %s%s%s\"}",
-                 eos_status_str(st), e ? " (" : "", e ? e : "");
-        if (e) {
-            size_t l = strlen(msg);
-            if (l + 2 < sizeof(msg)) { msg[l-1] = ')'; msg[l] = '"'; msg[l+1] = '}'; msg[l+2] = '\0'; }
+        /* Build "session_open: <status>[ (<last_error>)]" into `detail`,
+         * then JSON-escape the whole thing when assembling the event so
+         * the terminal "done" payload is always valid JSON (issue #86). */
+        if (e != NULL) {
+            snprintf(detail, sizeof(detail), "%s (%s)", eos_status_str(st), e);
+        } else {
+            snprintf(detail, sizeof(detail), "%s", eos_status_str(st));
         }
+        (void)eos_json_error_event(msg, sizeof(msg), "session_open: ", detail);
         (void)sse_event(s, "done", msg);
         if (m) eos_model_close(m);
         return;
@@ -461,9 +465,8 @@ static void handle_generate(SOCKET s, const char *body, size_t blen) {
     st = eos_session_feed(ss, EOS_MODALITY_TEXT, prompt, strlen(prompt));
     if (st != EOS_OK) {
         char msg[512];
-        snprintf(msg, sizeof(msg),
-                 "{\"reason\":\"error\",\"detail\":\"feed: %s\"}",
-                 eos_status_str(st));
+        (void)eos_json_error_event(msg, sizeof(msg),
+                                   "feed: ", eos_status_str(st));
         (void)sse_event(s, "done", msg);
         eos_session_close(ss);
         if (m) eos_model_close(m);
